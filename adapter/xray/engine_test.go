@@ -15,9 +15,11 @@ import (
 	"time"
 
 	"github.com/readeem/mixray/adapter"
+	"github.com/readeem/mixray/adapter/outbound"
 	"github.com/readeem/mixray/common/convert"
 	"github.com/readeem/mixray/component/ca"
 	C "github.com/readeem/mixray/constant"
+	"github.com/readeem/mixray/tunnel"
 )
 
 func TestBatchPreservesTLSFromShareLinksWithMihomoRoots(t *testing.T) {
@@ -198,6 +200,74 @@ func TestStopClosesAndAllowsRestart(t *testing.T) {
 	}
 	if bo.batch.engine == nil {
 		t.Fatal("Start after Stop did not reinitialize the Xray engine")
+	}
+}
+
+type recordingEntry struct {
+	*outbound.Base
+	dialed chan string
+}
+
+func (r *recordingEntry) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
+	r.dialed <- metadata.RemoteAddress()
+	conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", metadata.RemoteAddress())
+	if err != nil {
+		return nil, err
+	}
+	return outbound.NewConn(conn, r), nil
+}
+
+func TestBatchDialerProxyUsesNativeXray(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			conn.Close()
+		}
+	}()
+
+	restoreEngine(t, C.EngineXray)
+	entry := &recordingEntry{
+		Base:   outbound.NewBase(outbound.BaseOption{Name: "entry", Type: C.Direct}),
+		dialed: make(chan string, 1),
+	}
+	prev := tunnel.Proxies()
+	tunnel.UpdateProxies(map[string]C.Proxy{"entry": adapter.NewProxy(entry)}, nil)
+	t.Cleanup(func() { tunnel.UpdateProxies(prev, nil) })
+
+	port := listener.Addr().(*net.TCPAddr).Port
+	mapping := map[string]any{
+		"name": "chained", "type": "vless", "server": "127.0.0.1", "port": port,
+		"uuid": "92d696db-0166-464e-91bb-b65f72b3d665", "dialer-proxy": "entry",
+	}
+	proxy := prepareProxy(t, mapping, PrepareBatches(false))
+	if batchOf(proxy) == nil {
+		t.Fatal("Xray did not accept a proxy with dialer-proxy")
+	}
+	if err := Start(map[string]C.Proxy{"chained": proxy}); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, err := proxy.DialContext(ctx, &C.Metadata{Host: "example.test", DstPort: 80})
+	if err != nil {
+		t.Fatalf("DialContext: %v", err)
+	}
+	conn.Close()
+	select {
+	case got := <-entry.dialed:
+		if want := listener.Addr().String(); got != want {
+			t.Fatalf("entry dialed %q, want %q", got, want)
+		}
+	case <-ctx.Done():
+		t.Fatal("entry proxy was not dialed")
 	}
 }
 

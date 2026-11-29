@@ -45,10 +45,11 @@ import (
 )
 
 type SocketOptions struct {
-	IPVersion string
-	TFO       bool
-	MPTCP     bool
-	Bootstrap bool
+	IPVersion   string
+	TFO         bool
+	MPTCP       bool
+	Bootstrap   bool
+	DialerProxy string
 }
 
 type Network interface {
@@ -111,6 +112,7 @@ func New(configs []ProxySpec, network Network, roots *x509.CertPool) (*Outbounds
 		opts := fields(p.Options)
 		options := SocketOptions{
 			IPVersion: opts.string("ip-version"), TFO: opts["tfo"] == true, MPTCP: opts["mptcp"] == true,
+			DialerProxy: opts.string("dialer-proxy"),
 		}
 		policies.Store(key, socketPolicy{ctx, network, options})
 		o.keys = append(o.keys, key)

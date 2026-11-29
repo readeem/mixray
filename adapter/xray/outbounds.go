@@ -66,7 +66,7 @@ func proxyOutbound(tag, socketKey string, p ProxySpec) (*xcore.OutboundHandlerCo
 
 	allowed := []string{"server", "port", "network", "tls", "servername", "sni", "udp", "tfo", "mptcp",
 		"ip-version", "alpn", "client-fingerprint", "reality-opts", "ws-opts", "grpc-opts", "xhttp-opts",
-		"skip-cert-verify"}
+		"skip-cert-verify", "dialer-proxy"}
 	if skip, set := options["skip-cert-verify"]; set && skip != false {
 		return nil, "unsupported option skip-cert-verify"
 	}
@@ -116,7 +116,7 @@ func proxyOutbound(tag, socketKey string, p ProxySpec) (*xcore.OutboundHandlerCo
 }
 
 func hysteriaOutbound(tag, socketKey string, options fields, server string, port int) (*xcore.OutboundHandlerConfig, string) {
-	if key := options.unsupported("server", "port", "password", "sni", "alpn", "skip-cert-verify", "ip-version", "tfo", "mptcp", "obfs", "obfs-password"); key != "" {
+	if key := options.unsupported("server", "port", "password", "sni", "alpn", "skip-cert-verify", "ip-version", "tfo", "mptcp", "obfs", "obfs-password", "dialer-proxy"); key != "" {
 		return nil, "unsupported option " + key
 	}
 	password := options.string("password")

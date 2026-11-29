@@ -16,9 +16,11 @@ import (
 	"github.com/readeem/mixray/common/structure"
 	"github.com/readeem/mixray/component/ca"
 	"github.com/readeem/mixray/component/dialer"
+	"github.com/readeem/mixray/component/proxydialer"
 	"github.com/readeem/mixray/component/resolver"
 	C "github.com/readeem/mixray/constant"
 	"github.com/readeem/mixray/log"
+	"github.com/readeem/mixray/tunnel"
 )
 
 // activeEngine stores 0 for xray (default) and 1 for mihomo.
@@ -280,6 +282,9 @@ func (MihomoNetwork) DialContext(ctx context.Context, address string, options So
 	case "ipv6-prefer":
 		opts = append(opts, dialer.WithPreferIPv6())
 	}
+	if options.DialerProxy != "" {
+		return proxydialer.NewByName(options.DialerProxy, tunnel.Tunnel).DialContext(ctx, "tcp", address)
+	}
 	return dialer.DialContext(ctx, "tcp", address, opts...)
 }
 
@@ -324,6 +329,10 @@ func (MihomoNetwork) ListenPacket(ctx context.Context, address string, options S
 	network := "udp4"
 	if remote.Addr().Is6() {
 		network = "udp6"
+	}
+	if options.DialerProxy != "" {
+		conn, err := proxydialer.NewByName(options.DialerProxy, tunnel.Tunnel).ListenPacket(ctx, network, "", remote)
+		return conn, net.UDPAddrFromAddrPort(remote), err
 	}
 	conn, err := dialer.ListenPacket(ctx, network, "", remote)
 	return conn, net.UDPAddrFromAddrPort(remote), err
