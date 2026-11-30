@@ -33,9 +33,10 @@ type internalProxyState struct {
 
 type Proxy struct {
 	C.ProxyAdapter
-	alive   atomic.Bool
-	history *queue.Queue[C.DelayHistory]
-	extra   xsync.Map[string, *internalProxyState]
+	probeConfig map[string]any
+	alive       atomic.Bool
+	history     *queue.Queue[C.DelayHistory]
+	extra       xsync.Map[string, *internalProxyState]
 }
 
 // Adapter implements C.Proxy

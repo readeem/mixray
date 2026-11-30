@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"reflect"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -68,18 +69,17 @@ func prepareBatches(customTrust bool, roots func() *x509.CertPool) PrepareProxie
 		for _, entry := range proxies {
 			proxy := entry.Proxy.(*adapter.Proxy)
 			kind, _ := entry.Mapping["type"].(string)
-			switch kind {
-			case "vless", "vmess", "trojan", "hysteria2", "ss":
-			default:
+			meta, ok := xrayProtocols[kind]
+			if !ok {
 				continue
 			}
 			options := maps.Clone(entry.Mapping)
 			delete(options, "name")
 			delete(options, "type")
-			if !normalizeOptions(decoder, options) || !usesNativeTLSName(kind, options) {
+			if !normalizeOptions(decoder, options) || !meta.usesNativeTLSName(options) {
 				continue
 			}
-			if usesCertificateAuthorities(kind, options) {
+			if meta.usesCertificateAuthorities(options) {
 				if keepNativeTrust {
 					continue
 				}
@@ -145,6 +145,74 @@ func batchOf(proxy C.Proxy) *batchedOutbound {
 	}
 	bo, _ := proxy.Adapter().(*batchedOutbound)
 	return bo
+}
+
+func (p *batchedOutbound) ProbeMeta(metadata *C.Metadata) outbound.ProbeMeta {
+	meta := p.ProxyAdapter.ProbeMeta(metadata)
+	if Engine() != C.EngineXray || len(meta.Peers) != 1 || meta.Peers[0].Packet {
+		return meta
+	}
+	for _, spec := range p.batch.specs {
+		if spec.Name != p.Name() {
+			continue
+		}
+		options := fields(spec.Options)
+		switch options.string("network") {
+		case "xhttp", "splithttp":
+			alpn, _ := options["alpn"].([]any)
+			if options["tls"] == true && len(options.object("reality-opts")) == 0 &&
+				slices.Equal(alpn, []any{"h3"}) {
+				meta.Peers = append(meta.Peers, outbound.ProbePeer{Address: p.Addr(), Packet: true})
+			}
+		}
+		break
+	}
+	return meta
+}
+
+func (p *batchedOutbound) PrepareProbeAdapter(ctx context.Context, hop C.Dialer, lookup bool) (C.ProxyAdapter, func(), error) {
+	if Engine() != C.EngineXray {
+		return nil, nil, nil
+	}
+	active, err := p.batch.get(p.Name())
+	if err != nil || active == nil {
+		return nil, nil, err
+	}
+	if !lookup && hop == nil {
+		return &preferredOutbound{ProxyAdapter: p.ProxyAdapter, native: active, diagnose: true}, nil, nil
+	}
+	p.batch.mu.Lock()
+	specs, roots := p.batch.specs, p.batch.roots
+	p.batch.mu.Unlock()
+	for _, spec := range specs {
+		if spec.Name != p.Name() {
+			continue
+		}
+		var trust *x509.CertPool
+		if roots != nil {
+			trust = roots()
+		}
+		owner, err := New([]ProxySpec{spec}, probeNetwork{ctx, MihomoNetwork{Dialer: hop}}, trust)
+		if err != nil {
+			return nil, nil, err
+		}
+		prepared := &preferredOutbound{ProxyAdapter: p.ProxyAdapter, native: owner.Get(spec.Name), diagnose: true}
+		return prepared, func() { _ = owner.Close() }, nil
+	}
+	return nil, nil, nil
+}
+
+type probeNetwork struct {
+	request context.Context
+	MihomoNetwork
+}
+
+func (n probeNetwork) DialContext(_ context.Context, address string, options SocketOptions) (net.Conn, error) {
+	return n.MihomoNetwork.DialContext(n.request, address, options)
+}
+
+func (n probeNetwork) ListenPacket(_ context.Context, address string, options SocketOptions) (net.PacketConn, *net.UDPAddr, error) {
+	return n.MihomoNetwork.ListenPacket(n.request, address, options)
 }
 
 // AdoptBatches reuses active Xray outbound batches whose normalized proxy specs
@@ -233,7 +301,8 @@ func Wrap(base outbound.ProxyAdapter, native *Outbound) outbound.ProxyAdapter {
 
 type preferredOutbound struct {
 	outbound.ProxyAdapter
-	native *Outbound
+	native   *Outbound
+	diagnose bool
 }
 
 func (p *preferredOutbound) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
@@ -241,7 +310,7 @@ func (p *preferredOutbound) DialContext(ctx context.Context, metadata *C.Metadat
 	if host == "" {
 		host = metadata.DstIP.String()
 	}
-	conn, err := p.native.DialContext(ctx, host, metadata.DstPort)
+	conn, err := p.native.dialContext(ctx, host, metadata.DstPort, p.diagnose)
 	if err != nil {
 		return nil, err
 	}
@@ -260,11 +329,13 @@ func (p *preferredOutbound) ListenPacketContext(ctx context.Context, metadata *C
 	return outbound.NewPacketConn(conn, p), nil
 }
 
-type MihomoNetwork struct{}
+type MihomoNetwork struct {
+	Dialer C.Dialer
+}
 
 var _ Network = MihomoNetwork{}
 
-func (MihomoNetwork) DialContext(ctx context.Context, address string, options SocketOptions) (net.Conn, error) {
+func (n MihomoNetwork) DialContext(ctx context.Context, address string, options SocketOptions) (net.Conn, error) {
 	if options.Bootstrap {
 		ctx = WithBootstrapLookup(ctx)
 	}
@@ -282,13 +353,13 @@ func (MihomoNetwork) DialContext(ctx context.Context, address string, options So
 	case "ipv6-prefer":
 		opts = append(opts, dialer.WithPreferIPv6())
 	}
-	if options.DialerProxy != "" {
-		return proxydialer.NewByName(options.DialerProxy, tunnel.Tunnel).DialContext(ctx, "tcp", address)
+	if hop := n.hop(options); hop != nil {
+		return hop.DialContext(ctx, "tcp", address)
 	}
 	return dialer.DialContext(ctx, "tcp", address, opts...)
 }
 
-func (MihomoNetwork) ListenPacket(ctx context.Context, address string, options SocketOptions) (net.PacketConn, *net.UDPAddr, error) {
+func (m MihomoNetwork) ListenPacket(ctx context.Context, address string, options SocketOptions) (net.PacketConn, *net.UDPAddr, error) {
 	if options.Bootstrap {
 		ctx = WithBootstrapLookup(ctx)
 	}
@@ -330,30 +401,22 @@ func (MihomoNetwork) ListenPacket(ctx context.Context, address string, options S
 	if remote.Addr().Is6() {
 		network = "udp6"
 	}
-	if options.DialerProxy != "" {
-		conn, err := proxydialer.NewByName(options.DialerProxy, tunnel.Tunnel).ListenPacket(ctx, network, "", remote)
+	if hop := m.hop(options); hop != nil {
+		conn, err := hop.ListenPacket(ctx, network, "", remote)
 		return conn, net.UDPAddrFromAddrPort(remote), err
 	}
 	conn, err := dialer.ListenPacket(ctx, network, "", remote)
 	return conn, net.UDPAddrFromAddrPort(remote), err
 }
 
-func usesNativeTLSName(kind string, options map[string]any) bool {
-	_, sni := options["sni"]
-	_, serverName := options["servername"]
-	switch kind {
-	case "vless", "vmess":
-		return !sni
-	case "trojan", "hysteria2":
-		return !serverName
-	default:
-		return !sni && !serverName && options["tls"] != true && options["reality-opts"] == nil
+func (n MihomoNetwork) hop(options SocketOptions) C.Dialer {
+	if n.Dialer != nil {
+		return n.Dialer
 	}
-}
-
-func usesCertificateAuthorities(kind string, options map[string]any) bool {
-	reality, _ := options["reality-opts"].(map[string]any)
-	return kind == "hysteria2" || len(reality) == 0 && (kind == "trojan" || options["tls"] == true)
+	if options.DialerProxy == "" {
+		return nil
+	}
+	return proxydialer.NewByName(options.DialerProxy, tunnel.Tunnel)
 }
 
 // Keep unsupported keys for Xray's allowlist and preserve the provider's original mapping.

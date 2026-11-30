@@ -414,6 +414,39 @@ func resolveMetadata(metadata *C.Metadata) (proxy C.Proxy, rule C.Rule, err erro
 	return
 }
 
+// ResolveTCPRoute selects the route without sniffing and updates the caller’s
+// metadata to the destination the selected route should dial.
+func ResolveTCPRoute(metadata *C.Metadata) (C.Proxy, C.Rule, error) {
+	if !metadata.Valid() || !isHandle(metadata.Type) {
+		return nil, nil, errors.New("route unavailable")
+	}
+	fixMetadata(metadata)
+	if FindProcessMode() == process.FindProcessAlways && metadata.Process == "" {
+		resolveProcess(metadata)
+	}
+	if err := preHandleMetadata(metadata); err != nil {
+		return nil, nil, err
+	}
+	proxy, rule, err := resolveMetadata(metadata)
+	if err == nil {
+		*metadata = *tcpDialMetadata(metadata)
+	}
+	return proxy, rule, err
+}
+
+func tcpDialMetadata(metadata *C.Metadata) *C.Metadata {
+	if metadata.Host != "" {
+		if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
+			if ip, _ := node.RandIP(); !resolver.IsFakeIP(ip) {
+				metadata.DstIP = ip
+				metadata.DNSMode = C.DNSHosts
+				return metadata.Pure()
+			}
+		}
+	}
+	return metadata
+}
+
 // processUDP starts a loop to handle udp packet
 func processUDP(queue chan C.PacketAdapter) {
 	for conn := range queue {
@@ -586,16 +619,7 @@ func handleTCPConn(connCtx C.ConnContext) {
 		return
 	}
 
-	dialMetadata := metadata
-	if len(metadata.Host) > 0 {
-		if node, ok := resolver.DefaultHosts.Search(metadata.Host, false); ok {
-			if dstIp, _ := node.RandIP(); !resolver.IsFakeIP(dstIp) {
-				dialMetadata.DstIP = dstIp
-				dialMetadata.DNSMode = C.DNSHosts
-				dialMetadata = dialMetadata.Pure()
-			}
-		}
-	}
+	dialMetadata := tcpDialMetadata(metadata)
 
 	var peekBytes []byte
 	var peekLen int

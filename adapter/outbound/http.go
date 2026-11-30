@@ -4,11 +4,11 @@ import (
 	"bufio"
 	"context"
 	"encoding/base64"
-	"errors"
 	"fmt"
 	"net"
 	"strconv"
 
+	"github.com/readeem/mixray/common/httputils"
 	N "github.com/readeem/mixray/common/net"
 	"github.com/readeem/mixray/component/ca"
 	C "github.com/readeem/mixray/constant"
@@ -133,19 +133,20 @@ func (h *Http) shakeHandContext(ctx context.Context, c net.Conn, br *bufio.Reade
 		return nil
 	}
 
-	if resp.StatusCode == http.StatusProxyAuthRequired {
-		return errors.New("HTTP need auth")
+	failure := httputils.StatusError{Code: resp.StatusCode, Connect: true}
+	switch resp.StatusCode {
+	case http.StatusProxyAuthRequired:
+		failure.Message = "HTTP need auth"
+	case http.StatusMethodNotAllowed:
+		failure.Message = "CONNECT method not allowed by proxy"
+	default:
+		if resp.StatusCode >= http.StatusInternalServerError {
+			failure.Message = resp.Status
+		} else {
+			failure.Message = fmt.Sprintf("can not connect remote err code: %d", resp.StatusCode)
+		}
 	}
-
-	if resp.StatusCode == http.StatusMethodNotAllowed {
-		return errors.New("CONNECT method not allowed by proxy")
-	}
-
-	if resp.StatusCode >= http.StatusInternalServerError {
-		return errors.New(resp.Status)
-	}
-
-	return fmt.Errorf("can not connect remote err code: %d", resp.StatusCode)
+	return failure
 }
 
 func NewHttp(option HttpOption) (*Http, error) {

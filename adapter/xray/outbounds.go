@@ -55,20 +55,58 @@ func buildOutbound(tag, kind string, settings fields, stream *conf.StreamConfig)
 	return c.Build()
 }
 
-func proxyOutbound(tag, socketKey string, p ProxySpec) (*xcore.OutboundHandlerConfig, string) {
+type protocolMeta struct {
+	tlsNameField string
+	tlsRequired  bool
+}
+
+var xrayProtocols = map[string]protocolMeta{
+	"vless":     {tlsNameField: "servername"},
+	"vmess":     {tlsNameField: "servername"},
+	"trojan":    {tlsNameField: "sni", tlsRequired: true},
+	"hysteria2": {tlsNameField: "sni", tlsRequired: true},
+	"ss":        {},
+}
+
+func (m protocolMeta) usesNativeTLSName(options map[string]any) bool {
+	_, sni := options["sni"]
+	_, serverName := options["servername"]
+	switch m.tlsNameField {
+	case "servername":
+		return !sni
+	case "sni":
+		return !serverName
+	default:
+		return !sni && !serverName && options["tls"] != true && options["reality-opts"] == nil
+	}
+}
+
+func (m protocolMeta) usesCertificateAuthorities(options map[string]any) bool {
+	if m.tlsNameField == "" {
+		return false
+	}
+	reality, _ := options["reality-opts"].(map[string]any)
+	return len(reality) == 0 && (m.tlsRequired || options["tls"] == true)
+}
+
+func proxyOutbound(tag, socketKey string, p ProxySpec) (*xcore.OutboundHandlerConfig, bool, string) {
 	options := fields(p.Options)
 	kind := p.Type
+	meta, supported := xrayProtocols[kind]
+	if !supported {
+		return nil, false, "unsupported protocol"
+	}
 	server, port := options.string("server"), options["port"]
 	n, ok := port.(int)
 	if !ok || n < 1 || n > 65535 || !safeHost(server) {
-		return nil, "unsupported endpoint"
+		return nil, false, "unsupported endpoint"
 	}
 
 	allowed := []string{"server", "port", "network", "tls", "servername", "sni", "udp", "tfo", "mptcp",
 		"ip-version", "alpn", "client-fingerprint", "reality-opts", "ws-opts", "grpc-opts", "xhttp-opts",
 		"skip-cert-verify", "dialer-proxy"}
 	if skip, set := options["skip-cert-verify"]; set && skip != false {
-		return nil, "unsupported option skip-cert-verify"
+		return nil, false, "unsupported option skip-cert-verify"
 	}
 	settings := fields{"address": server, "port": n}
 	switch kind {
@@ -83,7 +121,7 @@ func proxyOutbound(tag, socketKey string, p ProxySpec) (*xcore.OutboundHandlerCo
 	case "vmess":
 		allowed = append(allowed, "uuid", "alterId", "cipher", "packet-encoding", "xudp")
 		if alterID, _ := options["alterId"].(int); alterID != 0 {
-			return nil, "legacy VMess alterId"
+			return nil, false, "legacy VMess alterId"
 		}
 		cipher := options.string("cipher")
 		if cipher == "" {
@@ -91,7 +129,8 @@ func proxyOutbound(tag, socketKey string, p ProxySpec) (*xcore.OutboundHandlerCo
 		}
 		settings["id"], settings["security"] = options.string("uuid"), cipher
 	case "hysteria2":
-		return hysteriaOutbound(tag, socketKey, options, server, n)
+		out, reason := hysteriaOutbound(tag, socketKey, options, server, n)
+		return out, true, reason
 	case "trojan":
 		allowed = append(allowed, "password")
 		settings["password"] = options.string("password")
@@ -99,20 +138,19 @@ func proxyOutbound(tag, socketKey string, p ProxySpec) (*xcore.OutboundHandlerCo
 		allowed = append(allowed, "cipher", "password")
 		kind = "shadowsocks"
 		settings["method"], settings["password"] = options.string("cipher"), options.string("password")
-	default:
-		return nil, "unsupported protocol"
 	}
 	if key := options.unsupported(allowed...); key != "" {
-		return nil, "unsupported option " + key
+		return nil, false, "unsupported option " + key
 	}
 	if encoding := options.string("packet-encoding"); encoding != "" && encoding != "xudp" {
-		return nil, "unsupported packet encoding"
+		return nil, false, "unsupported packet encoding"
 	}
-	stream, reason := proxyStream(options, server, n, socketKey, p.Type == "trojan")
+	stream, pooled, reason := proxyStream(options, server, n, socketKey, meta.tlsRequired)
 	if reason != "" {
-		return nil, reason
+		return nil, false, reason
 	}
-	return configuredOutbound(tag, kind, settings, stream)
+	out, reason := configuredOutbound(tag, kind, settings, stream)
+	return out, pooled, reason
 }
 
 func hysteriaOutbound(tag, socketKey string, options fields, server string, port int) (*xcore.OutboundHandlerConfig, string) {
@@ -184,12 +222,12 @@ func isDomain(host string) bool {
 	})
 }
 
-func proxyStream(opts fields, server string, port int, socketKey string, tlsRequired bool) (*conf.StreamConfig, string) {
+func proxyStream(opts fields, server string, port int, socketKey string, tlsRequired bool) (*conf.StreamConfig, bool, string) {
 	stream := &conf.StreamConfig{SocketSettings: &conf.SocketConfig{Interface: socketKey}}
 	switch opts.string("ip-version") {
 	case "", "dual", "ipv4", "ipv6", "ipv4-prefer", "ipv6-prefer":
 	default:
-		return nil, "unsupported IP version preference"
+		return nil, false, "unsupported IP version preference"
 	}
 
 	network := conf.TransportProtocol(opts.string("network"))
@@ -204,19 +242,20 @@ func proxyStream(opts fields, server string, port int, socketKey string, tlsRequ
 		}
 	}
 	var websocketHost string
+	var pooled bool
 	stream.Network = &network
 	switch network {
 	case "tcp", "raw":
 	case "ws", "websocket":
 		ws := opts.object("ws-opts")
 		if key := ws.unsupported("path", "headers", "max-early-data", "early-data-header-name"); key != "" {
-			return nil, "unsupported WebSocket option " + key
+			return nil, false, "unsupported WebSocket option " + key
 		}
 		headers := headerStrings(ws.object("headers"))
 		for _, key := range slices.Sorted(maps.Keys(headers)) {
 			if strings.EqualFold(key, "Host") {
 				if websocketHost != "" && websocketHost != headers[key] {
-					return nil, "conflicting WebSocket Host headers"
+					return nil, false, "conflicting WebSocket Host headers"
 				}
 				websocketHost = headers[key]
 				delete(headers, key)
@@ -224,24 +263,25 @@ func proxyStream(opts fields, server string, port int, socketKey string, tlsRequ
 		}
 		path, err := url.Parse(ws.string("path"))
 		if err != nil || path.IsAbs() || path.Host != "" {
-			return nil, "invalid WebSocket path"
+			return nil, false, "invalid WebSocket path"
 		}
 		query := path.Query()
 		if n, _ := ws["max-early-data"].(int); n != 0 {
 			if header := ws.string("early-data-header-name"); header != "" && !strings.EqualFold(header, "Sec-WebSocket-Protocol") {
-				return nil, "unsupported WebSocket early-data header"
+				return nil, false, "unsupported WebSocket early-data header"
 			}
 			query.Set("ed", strconv.Itoa(n))
 			path.RawQuery = query.Encode()
 		}
 		if query.Has("ed") {
-			return nil, "WebSocket early data defers connection setup"
+			return nil, false, "WebSocket early data defers connection setup"
 		}
 		stream.WSSettings = &conf.WebSocketConfig{Path: path.String(), Host: websocketHost, Headers: headers}
 	case "grpc":
+		pooled = true
 		grpc := opts.object("grpc-opts")
 		if key := grpc.unsupported("grpc-service-name", "grpc-user-agent"); key != "" {
-			return nil, "unsupported gRPC option " + key
+			return nil, false, "unsupported gRPC option " + key
 		}
 		service := grpc.string("grpc-service-name")
 		if service == "" {
@@ -267,9 +307,10 @@ func proxyStream(opts fields, server string, port int, socketKey string, tlsRequ
 			Authority: authority, ServiceName: service, UserAgent: userAgent, LiteralRequestFields: true,
 		}
 	case "xhttp", "splithttp":
+		pooled = true
 		xhttp := opts.object("xhttp-opts")
 		if key := xhttp.unsupported("path", "host", "mode", "headers", "no-grpc-header", "x-padding-bytes"); key != "" {
-			return nil, "unsupported XHTTP option " + key
+			return nil, false, "unsupported XHTTP option " + key
 		}
 		host := xhttp.string("host")
 		if host == "" {
@@ -282,7 +323,7 @@ func proxyStream(opts fields, server string, port int, socketKey string, tlsRequ
 			}
 		}
 		if slices.Equal(alpn, []string{"h3"}) && opts["tls"] != true && len(opts.object("reality-opts")) == 0 {
-			return nil, "XHTTP HTTP/3 requires TLS"
+			return nil, false, "XHTTP HTTP/3 requires TLS"
 		}
 		conf := &conf.SplitHTTPConfig{Path: xhttp.string("path"), Host: host, Mode: xhttp.string("mode"),
 			Headers: headerStrings(xhttp.object("headers")), NoGRPCHeader: xhttp["no-grpc-header"] == true,
@@ -290,12 +331,12 @@ func proxyStream(opts fields, server string, port int, socketKey string, tlsRequ
 		if padding := xhttp.string("x-padding-bytes"); padding != "" {
 			if err := conf.XPaddingBytes.UnmarshalJSON(*raw(padding)); err != nil ||
 				conf.XPaddingBytes.From < 0 || conf.XPaddingBytes.To > 2048 {
-				return nil, "unsupported XHTTP padding range"
+				return nil, false, "unsupported XHTTP padding range"
 			}
 		}
 		stream.XHTTPSettings = conf
 	default:
-		return nil, "unsupported transport"
+		return nil, false, "unsupported transport"
 	}
 
 	sni := opts.string("servername")
@@ -309,15 +350,15 @@ func proxyStream(opts fields, server string, port int, socketKey string, tlsRequ
 		sni = server
 	}
 	if !safeHost(sni) {
-		return nil, "unsupported TLS server name"
+		return nil, false, "unsupported TLS server name"
 	}
 	fingerprint := opts.string("client-fingerprint")
 	if reality := opts.object("reality-opts"); len(reality) != 0 {
 		if key := reality.unsupported("public-key", "short-id", "support-x25519mlkem768"); key != "" {
-			return nil, "unsupported REALITY option " + key
+			return nil, false, "unsupported REALITY option " + key
 		}
 		if reality["support-x25519mlkem768"] == false {
-			return nil, "REALITY without the hybrid key exchange"
+			return nil, false, "REALITY without the hybrid key exchange"
 		}
 		if fingerprint == "" {
 			fingerprint = "chrome"
@@ -329,7 +370,7 @@ func proxyStream(opts fields, server string, port int, socketKey string, tlsRequ
 		stream.Security = "tls"
 		stream.TLSSettings = &conf.TLSConfig{UseSystemCA: true, ServerName: sni, Fingerprint: fingerprint, ALPN: (*conf.StringList)(&alpn)}
 	}
-	return stream, ""
+	return stream, pooled, ""
 }
 
 func headerStrings(headers fields) map[string]string {

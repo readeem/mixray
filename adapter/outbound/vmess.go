@@ -171,6 +171,21 @@ type WSOptions struct {
 	V2rayHttpUpgradeFastOpen bool              `proxy:"v2ray-http-upgrade-fast-open,omitempty"`
 }
 
+func (o WSOptions) tlsName(name, server string) string {
+	if name != "" {
+		return name
+	}
+	if host := o.Headers["Host"]; host != "" {
+		return host
+	}
+	for header, host := range o.Headers {
+		if strings.EqualFold(header, "Host") && host != "" {
+			return host
+		}
+	}
+	return server
+}
+
 func (v *Vmess) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (_ net.Conn, err error) {
 	switch v.option.Network {
 	case "ws":
@@ -195,12 +210,7 @@ func (v *Vmess) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 		}
 
 		if v.option.TLS {
-			serverName := host
-			if v.option.ServerName != "" {
-				serverName = v.option.ServerName
-			} else if host := wsOpts.Headers.Get("Host"); host != "" {
-				serverName = host
-			}
+			serverName := v.option.WSOpts.tlsName(v.option.ServerName, host)
 
 			if v.shadowTLSConfig != nil || v.restlsConfig != nil || v.jlsConfig != nil {
 				c, err = mihomoVMess.StreamTLSConn(ctx, c, &mihomoVMess.TLSConfig{
@@ -406,7 +416,7 @@ func (v *Vmess) dialContext(ctx context.Context) (c net.Conn, err error) {
 func (v *Vmess) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	c, err := v.dialContext(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 	defer func(c net.Conn) {
 		safeConnClose(c, err)
@@ -414,7 +424,7 @@ func (v *Vmess) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn
 
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 	return NewConn(c, v), err
 }
@@ -427,7 +437,7 @@ func (v *Vmess) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 	c, err := v.dialContext(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 	defer func(c net.Conn) {
 		safeConnClose(c, err)
@@ -435,7 +445,7 @@ func (v *Vmess) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 
 	if pc, ok := c.(net.PacketConn); ok {
@@ -601,7 +611,7 @@ func NewVmess(option VmessOption) (*Vmess, error) {
 		dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
 			c, err := v.dialer.DialContext(ctx, "tcp", v.addr)
 			if err != nil {
-				return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+				return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 			}
 			return c, nil
 		}

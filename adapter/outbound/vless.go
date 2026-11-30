@@ -152,6 +152,13 @@ type XHTTPDownloadSettings struct {
 	ClientFingerprint *string           `proxy:"client-fingerprint,omitempty"`
 }
 
+func (o VlessOption) xhttpDownloadEndpoint() (string, int, bool, []string, string) {
+	download := o.XHTTPOpts.DownloadSettings
+	return lo.FromPtrOr(download.Server, o.Server), lo.FromPtrOr(download.Port, o.Port),
+		lo.FromPtrOr(download.TLS, o.TLS), lo.FromPtrOr(download.ALPN, o.ALPN),
+		lo.FromPtrOr(download.ServerName, o.ServerName)
+}
+
 func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.Metadata) (_ net.Conn, err error) {
 	switch v.option.Network {
 	case "ws":
@@ -175,12 +182,7 @@ func (v *Vless) StreamConnContext(ctx context.Context, c net.Conn, metadata *C.M
 			}
 		}
 		if v.option.TLS {
-			serverName := host
-			if v.option.ServerName != "" {
-				serverName = v.option.ServerName
-			} else if host := wsOpts.Headers.Get("Host"); host != "" {
-				serverName = host
-			}
+			serverName := v.option.WSOpts.tlsName(v.option.ServerName, host)
 
 			if v.shadowTLSConfig != nil || v.restlsConfig != nil || v.jlsConfig != nil {
 				c, err = vmess.StreamTLSConn(ctx, c, &vmess.TLSConfig{
@@ -352,7 +354,7 @@ func (v *Vless) dialContext(ctx context.Context) (c net.Conn, err error) {
 func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn, err error) {
 	c, err := v.dialContext(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 	defer func(c net.Conn) {
 		safeConnClose(c, err)
@@ -360,7 +362,7 @@ func (v *Vless) DialContext(ctx context.Context, metadata *C.Metadata) (_ C.Conn
 
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 	return NewConn(c, v), err
 }
@@ -373,7 +375,7 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 	c, err := v.dialContext(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 	defer func(c net.Conn) {
 		safeConnClose(c, err)
@@ -381,7 +383,7 @@ func (v *Vless) ListenPacketContext(ctx context.Context, metadata *C.Metadata) (
 
 	c, err = v.StreamConnContext(ctx, c, metadata)
 	if err != nil {
-		return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+		return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 	}
 
 	if v.option.XUDP {
@@ -566,7 +568,7 @@ func NewVless(option VlessOption) (*Vless, error) {
 		dialFn := func(ctx context.Context, network, addr string) (net.Conn, error) {
 			c, err := v.dialer.DialContext(ctx, "tcp", v.addr)
 			if err != nil {
-				return nil, fmt.Errorf("%s connect error: %s", v.addr, err.Error())
+				return nil, fmt.Errorf("%s connect error: %w", v.addr, err)
 			}
 			return c, nil
 		}
@@ -722,16 +724,12 @@ func NewVless(option VlessOption) (*Vless, error) {
 				return nil, fmt.Errorf(`xhttp mode "stream-one" cannot be used with download-settings`)
 			}
 
-			downloadServer := lo.FromPtrOr(ds.Server, v.option.Server)
-			downloadPort := lo.FromPtrOr(ds.Port, v.option.Port)
-			downloadTLS := lo.FromPtrOr(ds.TLS, v.option.TLS)
-			downloadALPN := lo.FromPtrOr(ds.ALPN, v.option.ALPN)
+			downloadServer, downloadPort, downloadTLS, downloadALPN, downloadServerName := v.option.xhttpDownloadEndpoint()
 			downloadSkipCertVerify := lo.FromPtrOr(ds.SkipCertVerify, v.option.SkipCertVerify)
 			downloadNameCertVerify := lo.FromPtrOr(ds.NameCertVerify, v.option.NameCertVerify)
 			downloadFingerprint := lo.FromPtrOr(ds.Fingerprint, v.option.Fingerprint)
 			downloadCertificate := lo.FromPtrOr(ds.Certificate, v.option.Certificate)
 			downloadPrivateKey := lo.FromPtrOr(ds.PrivateKey, v.option.PrivateKey)
-			downloadServerName := lo.FromPtrOr(ds.ServerName, v.option.ServerName)
 			downloadClientFingerprint := lo.FromPtrOr(ds.ClientFingerprint, v.option.ClientFingerprint)
 			downloadEchConfig := v.echConfig
 			if ds.ECHOpts != nil {

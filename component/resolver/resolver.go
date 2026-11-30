@@ -55,8 +55,23 @@ type Resolver interface {
 	ResetConnection()
 }
 
+type lookupResolverKey struct{}
+
+// WithLookupResolver applies an isolated resolver to lookups made for this dial.
+func WithLookupResolver(ctx context.Context, r Resolver) context.Context {
+	return context.WithValue(ctx, lookupResolverKey{}, r)
+}
+
+func lookupResolver(ctx context.Context, fallback Resolver) Resolver {
+	if r, ok := ctx.Value(lookupResolverKey{}).(Resolver); ok {
+		return r
+	}
+	return fallback
+}
+
 // LookupIPv4WithResolver same as LookupIPv4, but with a resolver
 func LookupIPv4WithResolver(ctx context.Context, host string, r Resolver) ([]netip.Addr, error) {
+	r = lookupResolver(ctx, r)
 	if node, ok := DefaultHosts.Search(host, false); ok {
 		if addrs := utils.Filter(node.IPs, func(ip netip.Addr) bool {
 			return ip.Is4()
@@ -104,6 +119,7 @@ func ResolveIPv4(ctx context.Context, host string) (netip.Addr, error) {
 
 // LookupIPv6WithResolver same as LookupIPv6, but with a resolver
 func LookupIPv6WithResolver(ctx context.Context, host string, r Resolver) ([]netip.Addr, error) {
+	r = lookupResolver(ctx, r)
 	if DisableIPv6 {
 		return nil, ErrIPv6Disabled
 	}
@@ -153,6 +169,7 @@ func ResolveIPv6(ctx context.Context, host string) (netip.Addr, error) {
 
 // LookupIPWithResolver same as LookupIP, but with a resolver
 func LookupIPWithResolver(ctx context.Context, host string, r Resolver) ([]netip.Addr, error) {
+	r = lookupResolver(ctx, r)
 	if node, ok := DefaultHosts.Search(host, false); ok {
 		return node.IPs, nil
 	}
@@ -220,6 +237,7 @@ func ResolveIPPrefer6(ctx context.Context, host string) (netip.Addr, error) {
 }
 
 func ResolveECHWithResolver(ctx context.Context, host string, r Resolver) ([]byte, error) {
+	r = lookupResolver(ctx, r)
 	if r != nil && r.Invalid() {
 		return r.ResolveECH(ctx, host)
 	}

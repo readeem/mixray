@@ -105,7 +105,7 @@ func New(configs []ProxySpec, network Network, roots *x509.CertPool) (*Outbounds
 	for i, p := range configs {
 		tag := proxyTag(i)
 		key := prefix + tag
-		config, reason := proxyOutbound(tag, key, p)
+		config, pooled, reason := proxyOutbound(tag, key, p)
 		if reason != "" {
 			continue
 		}
@@ -120,9 +120,9 @@ func New(configs []ProxySpec, network Network, roots *x509.CertPool) (*Outbounds
 		handlers = append(handlers, config)
 		// Pooled transports can dial with a context unrelated to the request
 		// that needs DNS. Keep recursive bootstrap on a separate pool.
-		if needsBootstrapPool(p) {
+		if pooled && isDomain(opts.string("server")) {
 			bootstrapTag, bootstrapKey := tag+"-bootstrap", key+"-bootstrap"
-			bootstrap, reason := proxyOutbound(bootstrapTag, bootstrapKey, p)
+			bootstrap, _, reason := proxyOutbound(bootstrapTag, bootstrapKey, p)
 			if reason != "" {
 				o.Close()
 				return nil, errors.New("could not configure the Xray bootstrap outbound")
@@ -177,19 +177,6 @@ func (o *Outbounds) Close() error {
 	return nil
 }
 
-func needsBootstrapPool(p ProxySpec) bool {
-	opts := fields(p.Options)
-	if !isDomain(opts.string("server")) {
-		return false
-	}
-	switch opts.string("network") {
-	case "grpc", "xhttp", "splithttp":
-		return true
-	default:
-		return p.Type == "hysteria2"
-	}
-}
-
 type bootstrapLookup struct{}
 
 func WithBootstrapLookup(ctx context.Context) context.Context {
@@ -227,6 +214,10 @@ func (o *Outbound) session(ctx context.Context, dest xnet.Destination) (context.
 }
 
 func (o *Outbound) DialContext(ctx context.Context, host string, port uint16) (net.Conn, error) {
+	return o.dialContext(ctx, host, port, false)
+}
+
+func (o *Outbound) dialContext(ctx context.Context, host string, port uint16, diagnose bool) (net.Conn, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -235,7 +226,7 @@ func (o *Outbound) DialContext(ctx context.Context, host string, port uint16) (n
 	disarm := context.AfterFunc(run, func() { relay.Close() })
 	ready := make(chan struct{})
 	deadline, _ := ctx.Deadline()
-	d := &tcpAttempt{Dialer: handler, ready: ready, deadline: deadline}
+	d := &tcpAttempt{Dialer: handler, ready: ready, deadline: deadline, diagnose: diagnose}
 	run = context.WithValue(run, attemptKey{}, d)
 	done := make(chan struct{})
 	go func() {
@@ -256,6 +247,9 @@ func (o *Outbound) DialContext(ctx context.Context, host string, port uint16) (n
 	}
 	client.Close()
 	cancel()
+	if cause := d.failure.Load(); cause != nil {
+		return nil, *cause
+	}
 	if d.failed.Load() && !d.opened.Load() {
 		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: errUnreachable}
 	}
@@ -284,6 +278,8 @@ type tcpAttempt struct {
 	deadline time.Time
 	opened   atomic.Bool
 	failed   atomic.Bool
+	diagnose bool
+	failure  atomic.Pointer[error]
 }
 
 func (d *tcpAttempt) connected() { d.once.Do(func() { close(d.ready) }) }
@@ -292,6 +288,8 @@ func (d *tcpAttempt) Dial(ctx context.Context, dest xnet.Destination) (stat.Conn
 	conn, err := d.Dialer.Dial(ctx, dest)
 	if err == nil {
 		d.connected()
+	} else if d.diagnose && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		d.failure.Store(&err)
 	}
 	return conn, err
 }

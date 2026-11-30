@@ -24,6 +24,7 @@ type ProxyAdapter interface {
 	C.ProxyAdapter
 	DialOptions() []dialer.Option
 	ResolveUDP(ctx context.Context, metadata *C.Metadata) error
+	ProbeMeta(metadata *C.Metadata) ProbeMeta
 }
 
 type Base struct {

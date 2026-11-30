@@ -369,6 +369,10 @@ func (t *Transport) Dial() (net.Conn, error) {
 			if err != nil {
 				return nil, err
 			}
+			if response.StatusCode != http.StatusOK {
+				_ = response.Body.Close()
+				return nil, httputils.StatusError{Code: response.StatusCode}
+			}
 			return response.Body, nil
 		},
 		writer: writer,
