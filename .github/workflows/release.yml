@@ -24,6 +24,7 @@ concurrency:
 jobs:
   version:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     outputs:
@@ -58,10 +59,13 @@ jobs:
     permissions:
       contents: read
     uses: ./.github/workflows/ci.yml
+    with:
+      skip-cache: true
 
   publish:
     needs: [version, checks]
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: write
     steps:
@@ -84,6 +88,19 @@ jobs:
         run: |
           cd dist
           sha256sum --check SHA256SUMS
+          if tag_obj=$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}" 2>/dev/null); then
+            tag_type=$(jq -er '.object.type' <<<"$tag_obj")
+            tag_sha=$(jq -er '.object.sha' <<<"$tag_obj")
+            while [[ $tag_type == tag ]]; do
+              tag_obj=$(gh api "repos/${GH_REPO}/git/tags/${tag_sha}")
+              tag_type=$(jq -er '.object.type' <<<"$tag_obj")
+              tag_sha=$(jq -er '.object.sha' <<<"$tag_obj")
+            done
+            if [[ $tag_sha != "$GITHUB_SHA" ]]; then
+              echo "tag $TAG already exists at $tag_sha (expected $GITHUB_SHA); refusing to publish mismatched assets" >&2
+              exit 1
+            fi
+          fi
           # Draft first so a failed upload never exposes an incomplete release.
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             create_args=(--target "$GITHUB_SHA" --draft --title "$TAG" --generate-notes)
@@ -94,7 +111,7 @@ jobs:
           fi
           if [[ $(gh release view "$TAG" --json isDraft --jq .isDraft) == true ]]; then
             gh release upload "$TAG" mixray-* SHA256SUMS --clobber
-            gh release edit "$TAG" --draft=false --prerelease="$PRERELEASE"
+            gh release edit "$TAG" --target "$GITHUB_SHA" --draft=false --prerelease="$PRERELEASE"
           else
             echo "release $TAG is already published; refusing to overwrite" >&2
             exit 1

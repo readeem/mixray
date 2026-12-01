@@ -2,26 +2,72 @@
   "mihomo": {
     "module": "github.com/metacubex/mihomo",
     "repo": "MetaCubeX/mihomo",
+    "path": ".",
     "version": "v1.19.34",
     "sum": "h1:+nkzw4xRehvk2ldLHMelXszd0ES1ysE/ArL92KPfQno=",
-    "gomod_sum": "h1:Hlv3FJhuInvgHLuaSRkBpn5+at5eFS5QlybKlZ5RJP4="
+    "gomod_sum": "h1:Hlv3FJhuInvgHLuaSRkBpn5+at5eFS5QlybKlZ5RJP4=",
+    "exclude": [
+      ".gitignore",
+      ".golangci.yaml",
+      "Dockerfile",
+      "LICENSE",
+      "Makefile",
+      "Meta.png",
+      "README.md",
+      "check_amd64.sh",
+      "docker",
+      "docs",
+      "flake.lock",
+      "flake.nix"
+    ]
   },
-  "vendored": {
-    "xray-core": {
-      "module": "github.com/xtls/xray-core",
-      "repo": "XTLS/Xray-core",
-      "path": "internal/xray-core",
-      "version": "v1.260327.1-0.20261109052709-676eaf66f8f0",
-      "sum": "h1:p2uoadP+ulClbJ9dn+QioF2SfBqRly6VoKJosHqwcRo=",
-      "gomod_sum": "h1:qOpfp0I7DlfhmEHyiv0OV+6jbalzb41EFGegv0UfzBE="
-    },
-    "sing-quic": {
-      "module": "github.com/metacubex/sing-quic",
-      "repo": "MetaCubeX/sing-quic",
-      "path": "internal/sing-quic",
-      "version": "v0.0.0-20260904234848-1c242664697a",
-      "sum": "h1:qZzQwtWDrPU1LXoMow0/iLHY3mb7uauS/mho8hYcenE=",
-      "gomod_sum": "h1:6ayFGfzzBE85csgQkM3gf4neFq6s0losHlPRSxY+nuk="
-    }
+  "xray-core": {
+    "module": "github.com/xtls/xray-core",
+    "repo": "XTLS/Xray-core",
+    "path": "internal/xray-core",
+    "version": "v1.260327.1-0.20261109052709-676eaf66f8f0",
+    "sum": "h1:p2uoadP+ulClbJ9dn+QioF2SfBqRly6VoKJosHqwcRo=",
+    "gomod_sum": "h1:qOpfp0I7DlfhmEHyiv0OV+6jbalzb41EFGegv0UfzBE=",
+    "exclude": [
+      ".gitignore",
+      ".golangci.yaml",
+      ".golangci.yml",
+      "CODE_OF_CONDUCT.md",
+      "Makefile",
+      "README.md",
+      "SECURITY.md",
+      "testing",
+      "infra/vformat",
+      "infra/vprotogen",
+      "main/commands",
+      "main/confloader/external",
+      "main/distro",
+      "main/json",
+      "main/toml",
+      "main/yaml",
+      "main/main.go",
+      "main/run.go",
+      "main/version.go",
+      "**/*_test.go"
+    ]
+  },
+  "sing-quic": {
+    "module": "github.com/metacubex/sing-quic",
+    "repo": "MetaCubeX/sing-quic",
+    "path": "internal/sing-quic",
+    "version": "v0.0.0-20260904234848-1c242664697a",
+    "sum": "h1:qZzQwtWDrPU1LXoMow0/iLHY3mb7uauS/mho8hYcenE=",
+    "gomod_sum": "h1:6ayFGfzzBE85csgQkM3gf4neFq6s0losHlPRSxY+nuk=",
+    "exclude": [
+      ".gitignore",
+      ".golangci.yaml",
+      ".golangci.yml",
+      "CODE_OF_CONDUCT.md",
+      "Makefile",
+      "README.md",
+      "SECURITY.md",
+      "testing",
+      "**/*_test.go"
+    ]
   }
 }

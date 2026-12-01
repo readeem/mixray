@@ -7,10 +7,12 @@ export GOWORK=off
 
 # Check pinned upstream modules by their upstream identity, since rewritten
 # module paths are invisible to govulncheck's source/binary scanners.
-pins=("$(jq -er '.mihomo | "\(.module)@\(.version)"' upstream.json)")
-while IFS= read -r pin; do
-  [[ -n $pin ]] && pins+=("$pin")
-done < <(jq -r '.vendored // {} | to_entries[] | "\(.value.module)@\(.value.version)"' upstream.json)
+pins_raw=$(jq -er 'to_entries[] | "\(.value.module)@\(.value.version)"' upstream.json)
+mapfile -t pins <<<"$pins_raw"
+if (( ${#pins[@]} == 0 )) || [[ -z ${pins[0]} ]]; then
+  printf 'No upstream module pins found in upstream.json\n' >&2
+  exit 1
+fi
 
 advisories=$(govulncheck -mode query -format json "${pins[@]}" | jq -s '[.[] | .osv? | select(.) | {id, summary}]')
 if [[ $advisories != '[]' ]]; then

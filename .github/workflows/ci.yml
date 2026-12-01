@@ -2,6 +2,10 @@ name: CI
 
 on:
   workflow_call:
+    inputs:
+      skip-cache:
+        type: boolean
+        default: false
   pull_request:
   push:
     branches: [main]
@@ -11,6 +15,7 @@ permissions: {}
 jobs:
   check:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
@@ -19,9 +24,9 @@ jobs:
           persist-credentials: false
       - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
         with:
-          cache: ${{ github.ref_type != 'tag' }}
+          cache: ${{ github.ref_type != 'tag' && !inputs.skip-cache }}
       - name: cache go modules
-        if: github.ref_type != 'tag'
+        if: github.ref_type != 'tag' && !inputs.skip-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/pkg/mod
@@ -29,7 +34,7 @@ jobs:
           restore-keys: |
             go-mod-${{ runner.os }}-
       - name: cache go build
-        if: github.ref_type != 'tag'
+        if: github.ref_type != 'tag' && !inputs.skip-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/go-build
@@ -37,4 +42,5 @@ jobs:
           restore-keys: |
             go-build-${{ runner.os }}-${{ hashFiles('mise.lock') }}-${{ hashFiles('go.sum') }}-
             go-build-${{ runner.os }}-${{ hashFiles('mise.lock') }}-
+      # vulncheck is intentionally omitted from CI; run it manually before handoff.
       - run: mise run check

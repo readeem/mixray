@@ -5,8 +5,13 @@ on:
     - cron: '0 6 * * 1'
   workflow_dispatch:
     inputs:
+      target:
+        description: Upstream target name from upstream.json, or "all"
+        required: false
+        default: all
+        type: string
       version:
-        description: Optional upstream mihomo tag (defaults to latest v1.* release)
+        description: Optional target version (only valid when syncing a single target)
         required: false
         type: string
 
@@ -17,13 +22,58 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  sync:
+  targets:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
+    outputs:
+      targets: ${{ steps.resolve.outputs.targets }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+      - id: resolve
+        env:
+          INPUT_TARGET: ${{ inputs.target }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [[ ! -f upstream.json ]]; then
+            echo 'targets=[]' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          target="${INPUT_TARGET:-all}"
+          if [[ $target == all ]]; then
+            if [[ -n $INPUT_VERSION ]]; then
+              echo "version input cannot be set when target is all" >&2
+              exit 1
+            fi
+            targets=$(jq -c 'keys' upstream.json)
+          else
+            jq -e --arg t "$target" '.[$t] != null' upstream.json >/dev/null || {
+              echo "unknown upstream target: $target" >&2
+              exit 1
+            }
+            targets=$(jq -cn --arg t "$target" '[$t]')
+          fi
+          printf 'targets=%s\n' "$targets" >> "$GITHUB_OUTPUT"
+
+  sync:
+    needs: targets
+    if: needs.targets.outputs.targets != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJson(needs.targets.outputs.targets) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - uses: jdx/mise-action@d5574b52816a478f9d4e6529a3f6ff17a8a36785 # v5.2.8
       - name: restore go module cache
@@ -36,32 +86,69 @@ jobs:
       - name: sync upstream release
         id: sync
         env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ matrix.target }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          before=$(jq -er '.mihomo.version' upstream.json)
+          # Snapshot trusted helper scripts before merging upstream changes into the working tree.
+          mkdir -p "$RUNNER_TEMP/trusted-scripts"
+          cp -p scripts/lib.sh scripts/upstream-notes.sh "$RUNNER_TEMP/trusted-scripts/"
+
+          before=$(jq -er --arg t "$TARGET" '.[$t].version' upstream.json)
+          repo=$(jq -er --arg t "$TARGET" '.[$t].repo' upstream.json)
+          module=$(jq -er --arg t "$TARGET" '.[$t].module' upstream.json)
+          conflicts_file="$RUNNER_TEMP/conflicts-${TARGET}.txt"
+          args=(--allow-conflicts --conflicts-file "$conflicts_file" "$TARGET")
           if [[ -n $INPUT_VERSION ]]; then
-            ./scripts/sync-upstream.sh "$INPUT_VERSION"
-          else
-            ./scripts/sync-upstream.sh
+            args+=("$INPUT_VERSION")
           fi
-          after=$(jq -er '.mihomo.version' upstream.json)
+          ./scripts/sync-upstream.sh "${args[@]}"
+          after=$(jq -er --arg t "$TARGET" '.[$t].version' upstream.json)
           if git diff --quiet && [[ -z $(git status --porcelain) ]]; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          printf 'changed=true\nbefore=%s\nafter=%s\n' "$before" "$after" >> "$GITHUB_OUTPUT"
-      - name: restore go build cache
+          has_conflicts=false
+          if [[ -s $conflicts_file ]]; then
+            has_conflicts=true
+          fi
+          printf 'changed=true\ntarget=%s\nrepo=%s\nmodule=%s\nbefore=%s\nafter=%s\nhas_conflicts=%s\n' \
+            "$TARGET" "$repo" "$module" "$before" "$after" "$has_conflicts" >> "$GITHUB_OUTPUT"
+      - name: prepare pull request body
         if: steps.sync.outputs.changed == 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.cache/go-build
-          key: go-build-${{ runner.os }}-${{ hashFiles('mise.lock') }}-${{ hashFiles('go.sum') }}-${{ hashFiles('**/*.go') }}
-          restore-keys: |
-            go-build-${{ runner.os }}-${{ hashFiles('mise.lock') }}-${{ hashFiles('go.sum') }}-
-            go-build-${{ runner.os }}-${{ hashFiles('mise.lock') }}-
-      - name: check updated tree
-        if: steps.sync.outputs.changed == 'true'
-        run: mise run check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ steps.sync.outputs.target }}
+          REPO: ${{ steps.sync.outputs.repo }}
+          MODULE: ${{ steps.sync.outputs.module }}
+          BEFORE: ${{ steps.sync.outputs.before }}
+          AFTER: ${{ steps.sync.outputs.after }}
+          HAS_CONFLICTS: ${{ steps.sync.outputs.has_conflicts }}
+        run: |
+          conflicts_file="$RUNNER_TEMP/conflicts-${TARGET}.txt"
+          body_file="$RUNNER_TEMP/pr-body-${TARGET}.md"
+
+          {
+            printf 'Automated upstream sync of \x60%s\x60 from \x60%s\x60 to \x60%s\x60.\n\n' "$REPO" "$BEFORE" "$AFTER"
+            if [[ $HAS_CONFLICTS == true ]]; then
+              cat <<'EOF'
+          > [!WARNING]
+          > This sync completed with 3-way merge conflicts. Resolve the conflict markers and run `go mod tidy` and `mise run check` before merging:
+          >
+          EOF
+              while IFS= read -r file; do
+                [[ -n $file ]] && printf '> - \x60%s\x60\n' "$file"
+              done < "$conflicts_file"
+              printf '\n'
+            fi
+            "$RUNNER_TEMP/trusted-scripts/upstream-notes.sh" "$REPO" "$BEFORE" "$AFTER" "$MODULE" || true
+          } > "$body_file"
+
+          if (( $(wc -c < "$body_file") > 60000 )); then
+            head -c 60000 "$body_file" > "${body_file}.tmp"
+            printf '\n\n*(Release notes truncated.)*\n' >> "${body_file}.tmp"
+            mv "${body_file}.tmp" "$body_file"
+          fi
       - name: generate app token
         id: app-token
         if: steps.sync.outputs.changed == 'true'
@@ -69,24 +156,44 @@ jobs:
         with:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - name: open pull request
         if: steps.sync.outputs.changed == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          BEFORE: ${{ steps.sync.outputs.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          TARGET: ${{ steps.sync.outputs.target }}
           AFTER: ${{ steps.sync.outputs.after }}
         run: |
-          branch="chore/sync-mihomo-${AFTER}"
+          branch="chore/sync-${TARGET}-${AFTER}"
+          body_file="$RUNNER_TEMP/pr-body-${TARGET}.md"
+          bot_email="41898282+github-actions[bot]@users.noreply.github.com"
+
           git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.email "$bot_email"
+          gh auth setup-git
+
+          expected_oid=$(git ls-remote --heads origin "$branch" | awk '{print $1}')
+          if [[ -n $expected_oid ]]; then
+            git fetch --depth=1 origin "$expected_oid"
+            tip_email=$(git show -s --format='%ce' "$expected_oid")
+            if [[ $tip_email != "$bot_email" ]]; then
+              echo "Existing branch $branch has non-bot commits ($tip_email); preserving branch without force-push" >&2
+              exit 0
+            fi
+          fi
+
           git checkout -B "$branch"
           git add -A
-          git commit -m "chore(upstream): sync mihomo ${AFTER}"
-          git push --force-with-lease "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "HEAD:refs/heads/${branch}"
-          if ! gh pr view "$branch" >/dev/null 2>&1; then
+          git commit -m "chore(upstream): sync ${TARGET} ${AFTER}"
+          git push --force-with-lease="refs/heads/${branch}:${expected_oid}" origin "HEAD:refs/heads/${branch}"
+          if gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr edit "$branch" --body-file "$body_file"
+          else
             gh pr create \
               --head "$branch" \
-              --base main \
-              --title "chore(upstream): sync mihomo ${AFTER}" \
-              --body "Automated upstream sync of MetaCubeX/mihomo from ${BEFORE} to ${AFTER}."
+              --base "$DEFAULT_BRANCH" \
+              --title "chore(upstream): sync ${TARGET} ${AFTER}" \
+              --body-file "$body_file"
           fi
