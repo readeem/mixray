@@ -65,7 +65,7 @@ require (
 	github.com/pelletier/go-toml v1.9.5
 	github.com/pion/stun/v3 v3.1.7
 	github.com/pires/go-proxyproto v0.15.0
-	github.com/rasky/go-lzo v0.0.0-20200203143853-96a758eda86e
+	github.com/rasky/go-lzo v0.0.0-20261012164727-ad21c35a1111
 	github.com/refraction-networking/utls v1.8.3-0.20261108164504-a13c59ffe98b
 	github.com/robfig/cron/v3 v3.0.1
 	github.com/samber/lo v1.53.0
