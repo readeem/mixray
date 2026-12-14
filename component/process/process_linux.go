@@ -241,7 +241,7 @@ func resolveProcessNameByProcSearch(inode, uid uint32) (string, error) {
 			continue
 		}
 		if err != nil {
-			return "", err
+			continue
 		}
 		if info.Sys().(*syscall.Stat_t).Uid != uid {
 			continue
