@@ -3,9 +3,9 @@
     "module": "github.com/metacubex/mihomo",
     "repo": "MetaCubeX/mihomo",
     "path": ".",
-    "version": "v1.19.34",
-    "sum": "h1:+nkzw4xRehvk2ldLHMelXszd0ES1ysE/ArL92KPfQno=",
-    "gomod_sum": "h1:Hlv3FJhuInvgHLuaSRkBpn5+at5eFS5QlybKlZ5RJP4=",
+    "version": "v1.19.35",
+    "sum": "h1:rXnZaSUqbnq4DJ30zrYkatcN+y25HvyuRJJHy/OJKU0=",
+    "gomod_sum": "h1:B7or9q8LTWmJOzSKeThOWFKMVIyzaSYP7vSFAD+llPw=",
     "exclude": [
       ".gitignore",
       ".golangci.yaml",
