@@ -82,7 +82,7 @@ require (
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
 	golang.org/x/crypto v0.61.0
 	golang.org/x/crypto/x509roots/fallback v0.0.0-20261216131220-24b868333c62
-	golang.org/x/exp v0.0.0-20261216152054-b7a3c825e62f
+	golang.org/x/exp v0.0.0-20261217223541-e6460879a3b2
 	golang.org/x/net v0.65.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
