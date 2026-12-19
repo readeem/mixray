@@ -76,7 +76,7 @@ require (
 	github.com/xtls/reality v0.0.0-20261108101329-4bb46b2afd8b
 	github.com/yosida95/uritemplate/v3 v3.0.2
 	github.com/yuin/gopher-lua v1.1.2
-	gitlab.com/go-extension/aes-ccm v0.0.0-20261214163923-87d88c8ae07d
+	gitlab.com/go-extension/aes-ccm v0.0.0-20261218160733-728a9fc999c6
 	go.uber.org/automaxprocs v1.6.0
 	go.yaml.in/yaml/v3 v3.0.5
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
