@@ -45,7 +45,7 @@ require (
 	github.com/metacubex/sevenzip v1.6.4
 	github.com/metacubex/sing v0.5.9
 	github.com/metacubex/sing-mux v0.3.12
-	github.com/metacubex/sing-shadowsocks v0.2.13
+	github.com/metacubex/sing-shadowsocks v0.2.14
 	github.com/metacubex/sing-shadowsocks2 v0.2.8
 	github.com/metacubex/sing-tun v0.4.29
 	github.com/metacubex/sing-vmess v0.2.5
