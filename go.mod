@@ -174,5 +174,5 @@ require (
 	golang.org/x/tools v0.54.0 // indirect
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261214173527-5f09e1c32006 // indirect
 	gopkg.in/yaml.v2 v2.4.0 // indirect
-	gvisor.dev/gvisor v0.0.0-20261213121716-fd71ae9235f9 // indirect
+	gvisor.dev/gvisor v0.0.0-20261219030106-caae24cd475f // indirect
 )
