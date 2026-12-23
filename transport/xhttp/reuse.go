@@ -1,6 +1,7 @@
 package xhttp
 
 import (
+	"net"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,6 +40,9 @@ type ReuseTransport struct {
 }
 
 func (rt *ReuseTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if rt.entry.isClosed() {
+		return nil, net.ErrClosed
+	}
 	return rt.entry.transport.RoundTrip(req)
 }
 

@@ -371,6 +371,7 @@ func (c *Client) getTransport() (uploadTransport http.RoundTripper, downloadTran
 }
 
 func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
+	parentCtx := c.context()
 	transport, _, err := c.getTransport()
 	if err != nil {
 		return nil, err
@@ -392,7 +393,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 	// which can't be sent because we haven't returned the conn yet.
 	gotConn := make(chan bool, 1)
 
-	reqCtx, reqCancel := context.WithCancel(c.context()) // reqCtx must alive during conn not closed
+	reqCtx, reqCancel := context.WithCancel(parentCtx) // reqCtx must alive during conn not closed
 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
 	defer stop()                                   // disconnect ctx with reqCtx after dialing
 
@@ -463,6 +464,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
+	parentCtx := c.context()
 	uploadTransport, downloadTransport, err := c.getTransport()
 	if err != nil {
 		return nil, err
@@ -493,7 +495,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	// Async download: avoid blocking on CDN response header buffering
 	gotConn := make(chan bool, 1)
 
-	reqCtx, reqCancel := context.WithCancel(c.context()) // reqCtx must alive during conn not closed
+	reqCtx, reqCancel := context.WithCancel(parentCtx) // reqCtx must alive during conn not closed
 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
 	defer stop()                                   // disconnect ctx with reqCtx after dialing
 
@@ -606,6 +608,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
+	parentCtx := c.context()
 	uploadTransport, downloadTransport, err := c.getTransport()
 	if err != nil {
 		return nil, err
@@ -623,7 +626,6 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 		Path:   downloadCfg.NormalizedPath(),
 	}
 
-	parentCtx := c.context()
 	writerCtx, writerCancel := context.WithCancel(parentCtx)
 	writer := &PacketUpWriter{
 		ctx:                  writerCtx,
