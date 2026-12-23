@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/readeem/mixray/adapter/inbound"
@@ -364,6 +365,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			return
 		}
 		l.defaultInterfaceMonitor = defaultInterfaceMonitor
+		var monitorReady atomic.Bool
 		defaultInterfaceMonitor.RegisterCallback(func(defaultInterface *control.Interface, event int) {
 			if defaultInterface != nil {
 				log.Warnln("[TUN] default interface changed by monitor, => %s", defaultInterface.Name)
@@ -371,13 +373,18 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 				log.Errorln("[TUN] default interface lost by monitor")
 			}
 			iface.FlushCache()
+			resolver.ClearCache()
 			resolver.ResetConnection() // reset resolver's connection after default interface changed
+			if monitorReady.Load() {
+				resetProxyConnections(tunnel)
+			}
 		})
 		err = defaultInterfaceMonitor.Start()
 		if err != nil {
 			err = E.Cause(err, "start DefaultInterfaceMonitor")
 			return
 		}
+		monitorReady.Store(true)
 
 		if options.AutoDetectInterface {
 			l.cDialerInterfaceFinder = &cDialerInterfaceFinder{
@@ -693,6 +700,32 @@ func (l *Listener) Close() error {
 		l.networkUpdateMonitor,
 		l.packageManager,
 	)
+}
+
+func resetProxyConnections(tunnel C.Tunnel) {
+	if tunnel == nil {
+		return
+	}
+	reset := func(proxy C.Proxy) {
+		if proxy == nil {
+			return
+		}
+		if resetter, ok := proxy.Adapter().(interface{ ResetConnection() }); ok {
+			resetter.ResetConnection()
+		}
+	}
+	if t, ok := tunnel.(interface{ Proxies() map[string]C.Proxy }); ok {
+		for _, proxy := range t.Proxies() {
+			reset(proxy)
+		}
+	}
+	if t, ok := tunnel.(interface{ Providers() map[string]P.ProxyProvider }); ok {
+		for _, provider := range t.Providers() {
+			for _, proxy := range provider.Proxies() {
+				reset(proxy)
+			}
+		}
+	}
 }
 
 func (l *Listener) Config() LC.Tun {

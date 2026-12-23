@@ -203,6 +203,61 @@ func TestStopClosesAndAllowsRestart(t *testing.T) {
 	}
 }
 
+func TestResetConnectionClosesActiveEngineAndReconnects(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- conn
+		}
+	}()
+	restoreEngine(t, C.EngineXray)
+
+	mapping := map[string]any{
+		"name": "plain", "type": "vless", "server": "127.0.0.1", "port": listener.Addr().(*net.TCPAddr).Port,
+		"uuid": "92d696db-0166-464e-91bb-b65f72b3d665",
+	}
+	proxy := prepareProxy(t, mapping, PrepareBatches(false))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	first, err := proxy.DialContext(ctx, &C.Metadata{Host: "example.test", DstPort: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Close()
+	firstPeer := <-accepted
+	defer firstPeer.Close()
+
+	resetter, ok := proxy.Adapter().(interface{ ResetConnection() })
+	if !ok {
+		t.Fatal("wrapped proxy adapter does not implement ResetConnection")
+	}
+	resetter.ResetConnection()
+
+	first.SetReadDeadline(time.Now().Add(time.Second))
+	var b [1]byte
+	if _, err := first.Read(b[:]); err == nil {
+		t.Fatal("connection remained open after ResetConnection")
+	}
+
+	second, err := proxy.DialContext(ctx, &C.Metadata{Host: "example.test", DstPort: 80})
+	if err != nil {
+		t.Fatalf("DialContext after ResetConnection: %v", err)
+	}
+	defer second.Close()
+	secondPeer := <-accepted
+	defer secondPeer.Close()
+}
+
 type recordingEntry struct {
 	*outbound.Base
 	dialed chan string

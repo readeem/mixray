@@ -28,6 +28,8 @@ import (
 
 type client struct {
 	lock         chan struct{}
+	ctx          context.Context
+	cancel       context.CancelFunc
 	instance     *core.Instance
 	forced       bool
 	dest         net.Destination
@@ -57,8 +59,8 @@ func (c *client) status() status {
 
 func (c *client) close() {
 	c.conn.CloseWithError(closeErrCodeOK, "")
-	c.tr.Close()
 	c.pktConn.Close()
+	c.tr.Close()
 	c.conn = nil
 	c.tr = nil
 	c.pktConn = nil
@@ -69,6 +71,14 @@ func (c *client) dial(ctx context.Context) error {
 	if c.forced {
 		return errors.New("client is closed")
 	}
+
+	dialCtx, stopDial := context.WithCancel(ctx)
+	stopOnClose := context.AfterFunc(c.ctx, stopDial)
+	defer func() {
+		stopOnClose()
+		stopDial()
+	}()
+	ctx = dialCtx
 
 	switch c.status() {
 	case StatusActive:
@@ -182,8 +192,8 @@ func (c *client) dial(ctx context.Context) error {
 		if conn != nil {
 			_ = conn.CloseWithError(closeErrCodeProtocolError, "")
 		}
-		_ = tr.Close()
 		_ = pktConn.Close()
+		_ = tr.Close()
 		return err
 	}
 	_ = resp.Body.Close()
@@ -191,8 +201,8 @@ func (c *client) dial(ctx context.Context) error {
 	if resp.StatusCode != StatusAuthOK {
 		_ = rt.Close()
 		_ = conn.CloseWithError(closeErrCodeProtocolError, "")
-		_ = tr.Close()
 		_ = pktConn.Close()
+		_ = tr.Close()
 		return errors.New("auth failed code ", resp.StatusCode)
 	}
 
@@ -278,6 +288,9 @@ func (c *client) udp(ctx context.Context) (stat.Connection, error) {
 }
 
 func (c *client) clean(force bool) {
+	if force {
+		c.cancel()
+	}
 	c.lock <- struct{}{}
 	if force {
 		c.forced = true
@@ -348,10 +361,17 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 
 	if c == nil {
 		manager.Lock()
+		if streamSettings.IsClosed() {
+			manager.Unlock()
+			return nil, errors.New("hysteria transport is closed")
+		}
 		c = manager.m[dialerConfKey]
 		if c == nil {
+			clientCtx, clientCancel := context.WithCancel(context.Background())
 			c = &client{
 				lock:         make(chan struct{}, 1),
+				ctx:          clientCtx,
+				cancel:       clientCancel,
 				instance:     core.FromContext(ctx),
 				dest:         dest,
 				config:       streamSettings.ProtocolSettings.(*Config),
@@ -359,6 +379,19 @@ func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.Me
 				socketConfig: streamSettings.SocketSettings,
 				finalMask:    streamSettings.FinalMask,
 				quicParams:   streamSettings.QuicParams,
+			}
+			if err := streamSettings.OnClose(func() error {
+				manager.Lock()
+				if manager.m[dialerConfKey] == c {
+					delete(manager.m, dialerConfKey)
+				}
+				manager.Unlock()
+				c.clean(true)
+				return nil
+			}); err != nil {
+				clientCancel()
+				manager.Unlock()
+				return nil, err
 			}
 			manager.m[dialerConfKey] = c
 		}

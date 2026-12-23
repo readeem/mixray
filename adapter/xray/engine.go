@@ -538,32 +538,35 @@ func (b *outboundBatch) get(name string) (*Outbound, error) {
 
 func (b *outboundBatch) stop() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if b.retired {
+		b.mu.Unlock()
 		return
 	}
 	b.started = false
 	b.startErr = nil
-	if b.engine != nil {
-		if err := b.engine.Close(); err != nil {
+	engine := b.engine
+	b.engine = nil
+	b.mu.Unlock()
+	if engine != nil {
+		if err := engine.Close(); err != nil {
 			log.Warnln("Closing Xray outbounds: %s", err)
 		}
-		b.engine = nil
 	}
 }
 
 func (b *outboundBatch) retire() {
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	b.retired = true
 	b.started = true
 	b.startErr = nil
 	b.roots = nil
-	if b.engine != nil {
-		if err := b.engine.Close(); err != nil {
+	engine := b.engine
+	b.engine = nil
+	b.mu.Unlock()
+	if engine != nil {
+		if err := engine.Close(); err != nil {
 			log.Warnln("Closing Xray outbounds: %s", err)
 		}
-		b.engine = nil
 	}
 }
 
@@ -597,6 +600,13 @@ func (p *batchedOutbound) ListenPacketContext(ctx context.Context, metadata *C.M
 		return nil, err
 	}
 	return proxy.ListenPacketContext(ctx, metadata)
+}
+
+func (p *batchedOutbound) ResetConnection() {
+	p.batch.stop()
+	if resetter, ok := p.ProxyAdapter.(interface{ ResetConnection() }); ok {
+		resetter.ResetConnection()
+	}
 }
 
 func (p *batchedOutbound) Retire() {

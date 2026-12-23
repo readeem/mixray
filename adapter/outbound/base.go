@@ -399,6 +399,12 @@ func (p *autoCloseProxyAdapter) ListenPacketContext(ctx context.Context, metadat
 	return pc, nil
 }
 
+func (p *autoCloseProxyAdapter) ResetConnection() {
+	if resetter, ok := p.ProxyAdapter.(interface{ ResetConnection() }); ok {
+		resetter.ResetConnection()
+	}
+}
+
 func (p *autoCloseProxyAdapter) Close() error {
 	p.closeOnce.Do(func() {
 		log.Debugln("Closing outdated proxy [%s]", p.Name())
