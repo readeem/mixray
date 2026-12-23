@@ -95,7 +95,9 @@ func (c *Client) connectToServer(dialer utils.PacketDialer) error {
 		return fmt.Errorf("auth error: %s", msg)
 	}
 	// All good
+	c.udpSessionMutex.Lock()
 	c.udpSessionMap = make(map[uint32]chan *udpMessage)
+	c.udpSessionMutex.Unlock()
 	go c.handleMessage(qs)
 	c.quicSession = qs
 	return nil

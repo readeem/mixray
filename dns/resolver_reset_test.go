@@ -284,6 +284,7 @@ func TestResolverPolicyClientDoTResetAndReconnect(t *testing.T) {
 			},
 		},
 	})
+	t.Cleanup(rs.ResetConnection)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

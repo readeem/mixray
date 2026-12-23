@@ -710,27 +710,34 @@ func TestAnyTLSResetConnectionAndReconnect(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	// Exercise both an idle pooled session and an active session across ResetConnection.
+	// Open two concurrent streams so session 1 parks in idleSession while
+	// session 2 stays active when ResetConnection runs.
 	idleStream, err := proxy.DialContext(ctx, testTargetMeta())
 	if err != nil {
 		t.Fatal(err)
 	}
 	assertEcho(t, ctx, idleStream, "anytls-idle")
-	_ = idleStream.Close()
 
 	activeStream, err := proxy.DialContext(ctx, testTargetMeta())
 	if err != nil {
+		_ = idleStream.Close()
 		t.Fatal(err)
 	}
 	defer activeStream.Close()
 	assertEcho(t, ctx, activeStream, "anytls-active")
+
+	if got := dialer.tcpDials.Load(); got != 2 {
+		_ = idleStream.Close()
+		t.Fatalf("AnyTLS TCP dials with two concurrent streams = %d, want 2", got)
+	}
+	_ = idleStream.Close()
 
 	proxy.ResetConnection()
 	assertConnClosed(t, activeStream)
 	select {
 	case <-dialer.firstClosed:
 	case <-ctx.Done():
-		t.Fatal("AnyTLS first TCP connection was not closed by ResetConnection")
+		t.Fatal("AnyTLS idle pooled TCP connection was not closed by ResetConnection")
 	}
 
 	reconnected, err := proxy.DialContext(ctx, testTargetMeta())
@@ -739,8 +746,8 @@ func TestAnyTLSResetConnectionAndReconnect(t *testing.T) {
 	}
 	defer reconnected.Close()
 	assertEcho(t, ctx, reconnected, "anytls-after")
-	if got := dialer.tcpDials.Load(); got < 2 {
-		t.Fatalf("AnyTLS TCP dials after reset = %d, want >= 2", got)
+	if got := dialer.tcpDials.Load(); got < 3 {
+		t.Fatalf("AnyTLS TCP dials after reset = %d, want >= 3", got)
 	}
 }
 
@@ -961,12 +968,38 @@ func TestWireGuardResetConnectionAndReconnect(t *testing.T) {
 	defer first.Close()
 	assertEcho(t, ctx, first, "wg-before")
 
+	// Drive active outbound sends concurrently with ResetConnection to cover BindUpdate vs Send synchronization.
+	stopTraffic := make(chan struct{})
+	trafficDone := make(chan struct{})
+	go func() {
+		defer close(trafficDone)
+		payload := []byte("wg-live")
+		buf := make([]byte, len(payload))
+		for {
+			select {
+			case <-stopTraffic:
+				return
+			default:
+			}
+			_ = first.SetDeadline(time.Now().Add(time.Second))
+			if _, err := first.Write(payload); err != nil {
+				return
+			}
+			if _, err := io.ReadFull(first, buf); err != nil {
+				return
+			}
+		}
+	}()
+
 	proxy.ResetConnection()
 	select {
 	case <-dialer.firstClosed:
 	case <-ctx.Done():
 		t.Fatal("WireGuard first UDP bind socket was not closed by ResetConnection")
 	}
+	close(stopTraffic)
+	_ = first.Close()
+	<-trafficDone
 
 	second, err := proxy.DialContext(ctx, wgTarget)
 	if err != nil {
