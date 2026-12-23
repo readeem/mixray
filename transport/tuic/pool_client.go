@@ -119,6 +119,25 @@ func (t *PoolClient) getClient(udp bool) Client {
 	}
 }
 
+func (t *PoolClient) ResetConnection() {
+	resetList := func(mu *sync.Mutex, clients *list.List[Client]) {
+		mu.Lock()
+		toClose := make([]Client, 0, clients.Len())
+		for it := clients.Front(); it != nil; it = it.Next() {
+			if it.Value != nil {
+				toClose = append(toClose, it.Value)
+			}
+		}
+		clients.Init()
+		mu.Unlock()
+		for _, client := range toClose {
+			client.ForceClose()
+		}
+	}
+	resetList(&t.tcpClientsMutex, &t.tcpClients)
+	resetList(&t.udpClientsMutex, &t.udpClients)
+}
+
 func NewPoolClientV4(clientOption *ClientOptionV4, dialFn DialFunc) *PoolClient {
 	p := &PoolClient{
 		dialFn: dialFn,

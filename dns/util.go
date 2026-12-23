@@ -143,10 +143,7 @@ func transform(servers []NameServer, resolver resolver.Resolver) []dnsClient {
 	return ret
 }
 
-// rewrapClient peels any existing wrapper layers off c to reach the raw transport
-// client, then re-wraps it according to params. Passing a raw client is fine (the
-// peel is a no-op), which lets a shared raw transport be re-wrapped per name server.
-func rewrapClient(c dnsClient, params map[string]string) dnsClient {
+func unwrapClient(c dnsClient) dnsClient {
 	for {
 		u, ok := c.(interface{ Unwrap() dnsClient })
 		if !ok {
@@ -154,6 +151,14 @@ func rewrapClient(c dnsClient, params map[string]string) dnsClient {
 		}
 		c = u.Unwrap()
 	}
+	return c
+}
+
+// rewrapClient peels any existing wrapper layers off c to reach the raw transport
+// client, then re-wraps it according to params. Passing a raw client is fine (the
+// peel is a no-op), which lets a shared raw transport be re-wrapped per name server.
+func rewrapClient(c dnsClient, params map[string]string) dnsClient {
+	c = unwrapClient(c)
 	c = wrapClientWithEdns0Subnet(c, params)
 	c = wrapClientWithDisableTypes(c, params)
 	return c

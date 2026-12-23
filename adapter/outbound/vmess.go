@@ -461,6 +461,17 @@ func (v *Vmess) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
+var _ ConnectionResetter = (*Vmess)(nil)
+
+func (v *Vmess) ResetConnection() {
+	if v.gunClient != nil {
+		_ = v.gunClient.Close()
+	}
+	if v.mekyaClient != nil {
+		v.mekyaClient.ResetConnection()
+	}
+}
+
 // Close implements C.ProxyAdapter
 func (v *Vmess) Close() error {
 	var errs []error

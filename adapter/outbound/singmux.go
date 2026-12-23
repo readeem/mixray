@@ -83,6 +83,17 @@ func (s *SingMux) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
+var _ ConnectionResetter = (*SingMux)(nil)
+
+func (s *SingMux) ResetConnection() {
+	if s.client != nil {
+		s.client.Reset()
+	}
+	if resetter, ok := s.ProxyAdapter.(ConnectionResetter); ok {
+		resetter.ResetConnection()
+	}
+}
+
 // Close implements C.ProxyAdapter
 func (s *SingMux) Close() error {
 	if s.client != nil {

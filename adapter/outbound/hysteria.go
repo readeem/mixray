@@ -263,6 +263,14 @@ func NewHysteria(option HysteriaOption) (*Hysteria, error) {
 	return outbound, nil
 }
 
+var _ ConnectionResetter = (*Hysteria)(nil)
+
+func (h *Hysteria) ResetConnection() {
+	if h.client != nil {
+		h.client.ResetConnection()
+	}
+}
+
 // Close implements C.ProxyAdapter
 func (h *Hysteria) Close() error {
 	if h.client != nil {

@@ -269,6 +269,14 @@ func (t *Trojan) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
+var _ ConnectionResetter = (*Trojan)(nil)
+
+func (t *Trojan) ResetConnection() {
+	if t.gunClient != nil {
+		_ = t.gunClient.Close()
+	}
+}
+
 // Close implements C.ProxyAdapter
 func (t *Trojan) Close() error {
 	var errs []error

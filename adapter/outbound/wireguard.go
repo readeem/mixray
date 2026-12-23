@@ -45,6 +45,8 @@ const (
 type wireguardGoDevice interface {
 	Close()
 	IpcSet(uapiConf string) error
+	BindUpdate() error
+	SendKeepalivesToPeersWithCurrentKeypair()
 }
 
 type WireGuard struct {
@@ -802,11 +804,31 @@ func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (string, er
 	return ipcConf, nil
 }
 
+var _ ConnectionResetter = (*WireGuard)(nil)
+
+func (w *WireGuard) ResetConnection() {
+	w.deviceMutex.Lock()
+	wgDevice := w.device
+	closed := w.runCtx.Err() != nil
+	w.deviceMutex.Unlock()
+	if wgDevice != nil && !closed {
+		if err := wgDevice.BindUpdate(); err != nil {
+			log.Warnln("[WG](%s) failed to update bind: %s", w.option.Name, err)
+		} else {
+			wgDevice.SendKeepalivesToPeersWithCurrentKeypair()
+		}
+	}
+	if w.resolver != nil {
+		w.resolver.ResetConnection()
+	}
+}
+
 // Close implements C.ProxyAdapter
 func (w *WireGuard) Close() error {
 	w.runCancel()
 	w.deviceMutex.Lock()
 	wgDevice := w.device
+	w.device = nil
 	w.deviceMutex.Unlock()
 	if wgDevice != nil {
 		wgDevice.Close()

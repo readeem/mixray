@@ -98,6 +98,10 @@ func (c *Client) createOutboundTLSConnection(ctx context.Context) (net.Conn, err
 	return tlsConn, nil
 }
 
+func (h *Client) ResetConnection() {
+	h.sessionClient.ResetConnection()
+}
+
 func (h *Client) Close() error {
 	return h.sessionClient.Close()
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/netip"
+	"reflect"
 	"time"
 
 	"github.com/readeem/mixray/common/arc"
@@ -397,24 +398,51 @@ func (r *Resolver) ClearCache() {
 }
 
 func (r *Resolver) ResetConnection() {
-	if r != nil {
-		// The network changed: lookups still in flight went out on the old network and may never be
-		// answered. Forget them before resetting the clients, which can block (DoH waits for clientMu),
-		// so new requests start a fresh lookup right away instead of joining the old ones.
-		r.group.Reset()
-		for _, c := range r.main {
-			c.ResetConnection()
-		}
-		for _, c := range r.fallback {
-			c.ResetConnection()
-		}
-		if dr := r.defaultResolver; dr != nil {
-			dr.ResetConnection()
-		}
-		// Forget them again after: a lookup that started while the clients were being reset may be using
-		// a connection from before the change, and requests made after ResetConnection must not join it.
-		r.group.Reset()
+	r.resetConnection(make(map[dnsClient]struct{}))
+}
+
+func (r *Resolver) resetConnection(seen map[dnsClient]struct{}) {
+	if r == nil {
+		return
 	}
+	resetClient := func(c dnsClient) {
+		if c == nil {
+			return
+		}
+		raw := unwrapClient(c)
+		if raw == nil {
+			return
+		}
+		if reflect.TypeOf(raw).Comparable() {
+			if _, ok := seen[raw]; ok {
+				return
+			}
+			seen[raw] = struct{}{}
+		}
+		raw.ResetConnection()
+	}
+
+	// The network changed: lookups still in flight went out on the old network and may never be
+	// answered. Forget them before resetting the clients, which can block (DoH waits for clientMu),
+	// so new requests start a fresh lookup right away instead of joining the old ones.
+	r.group.Reset()
+	for _, c := range r.main {
+		resetClient(c)
+	}
+	for _, c := range r.fallback {
+		resetClient(c)
+	}
+	for _, policy := range r.policy {
+		if policy != nil {
+			policy.ForEachClient(resetClient)
+		}
+	}
+	if dr := r.defaultResolver; dr != nil {
+		dr.resetConnection(seen)
+	}
+	// Forget them again after: a lookup that started while the clients were being reset may be using
+	// a connection from before the change, and requests made after ResetConnection must not join it.
+	r.group.Reset()
 }
 
 type NameServer struct {
@@ -517,9 +545,10 @@ func (rs Resolvers) ClearCache() {
 }
 
 func (rs Resolvers) ResetConnection() {
-	rs.Resolver.ResetConnection()
-	rs.ProxyResolver.ResetConnection()
-	rs.DirectResolver.ResetConnection()
+	seen := make(map[dnsClient]struct{})
+	rs.Resolver.resetConnection(seen)
+	rs.ProxyResolver.resetConnection(seen)
+	rs.DirectResolver.resetConnection(seen)
 }
 
 func NewResolverFromClient(client dnsClient) *Resolver {

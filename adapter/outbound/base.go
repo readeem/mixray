@@ -403,6 +403,8 @@ type ConnectionResetter interface {
 	ResetConnection()
 }
 
+var _ ConnectionResetter = (*autoCloseProxyAdapter)(nil)
+
 func (p *autoCloseProxyAdapter) ResetConnection() {
 	if resetter, ok := p.ProxyAdapter.(ConnectionResetter); ok {
 		resetter.ResetConnection()
