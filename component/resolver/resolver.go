@@ -252,18 +252,12 @@ func ClearCache() {
 	if DefaultResolver != nil {
 		go DefaultResolver.ClearCache()
 	}
-	if ProxyServerHostResolver != nil {
-		go ProxyServerHostResolver.ClearCache()
-	}
 	go SystemResolver.ClearCache() // SystemResolver unneeded check nil
 }
 
 func ResetConnection() {
 	if DefaultResolver != nil {
 		go DefaultResolver.ResetConnection()
-	}
-	if ProxyServerHostResolver != nil {
-		go ProxyServerHostResolver.ResetConnection()
 	}
 	go SystemResolver.ResetConnection() // SystemResolver unneeded check nil
 }

@@ -53,6 +53,11 @@ func (w packetWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
 	return w.conn.enqueue(mb)
 }
 
+func (w packetWriter) Close() error {
+	w.conn.closeDown()
+	return nil
+}
+
 type packetConn struct {
 	writer       *pipe.Writer
 	cancel       context.CancelFunc
@@ -65,6 +70,7 @@ type packetConn struct {
 
 	mu          sync.Mutex
 	pending     buf.MultiBuffer
+	head        int
 	queuedBytes int32
 	closed      bool
 	interrupted bool
@@ -123,17 +129,23 @@ func (c *packetConn) pop() (*buf.Buffer, error) {
 	if c.interrupted {
 		return nil, io.ErrClosedPipe
 	}
-	if len(c.pending) == 0 {
+	if c.head == len(c.pending) {
 		if c.closed {
 			return nil, io.EOF
 		}
 		return nil, nil
 	}
-	b := c.pending[0]
-	c.pending[0] = nil
-	c.pending = c.pending[1:]
-	if len(c.pending) == 0 {
-		c.pending = nil
+	b := c.pending[c.head]
+	c.pending[c.head] = nil
+	c.head++
+	if c.head == len(c.pending) {
+		c.pending = c.pending[:0]
+		c.head = 0
+	} else if c.head >= 64 && c.head*2 >= len(c.pending) {
+		n := copy(c.pending, c.pending[c.head:])
+		clear(c.pending[n:])
+		c.pending = c.pending[:n]
+		c.head = 0
 	}
 	c.queuedBytes -= b.Len()
 	return b, nil
@@ -176,14 +188,14 @@ func (c *packetConn) Close() error {
 	c.readDeadline.Set(time.Time{})
 	c.mu.Lock()
 	c.interrupted = true
-	c.pending = buf.ReleaseMulti(c.pending)
+	c.pending = buf.ReleaseMulti(c.pending[c.head:])
+	c.head = 0
 	c.queuedBytes = 0
 	c.mu.Unlock()
 	c.doneOnce.Do(func() { close(c.done) })
 	return nil
 }
 
-// Overflow drops UDP packets and never blocks a caller on an Xray transport.
 func (c *packetConn) SetDeadline(t time.Time) error {
 	c.readDeadline.Set(t)
 	return nil
@@ -194,5 +206,6 @@ func (c *packetConn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
+// Overflow drops UDP packets and never blocks a caller on an Xray transport.
 func (c *packetConn) SetWriteDeadline(time.Time) error { return nil }
 func (c *packetConn) LocalAddr() net.Addr              { return c.local }

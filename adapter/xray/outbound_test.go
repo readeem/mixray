@@ -824,6 +824,60 @@ func TestChainedHysteria2RecoversAfterOutageAndHonorsReadDeadline(t *testing.T) 
 	}
 }
 
+func TestPacketConnPropagatesDownlinkEOFImmediately(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var req [64]byte
+		_, _ = conn.Read(req[:])
+		// VLESS response header (version=0, addonsLen=0), then half-close downlink.
+		_, _ = conn.Write([]byte{0, 0})
+		_ = conn.(*net.TCPConn).CloseWrite()
+		<-ctx.Done()
+	}()
+
+	engine, err := xray.New([]xray.ProxySpec{{
+		Name: "vless", Type: "vless",
+		Options: map[string]any{
+			"server": "127.0.0.1", "port": listener.Addr().(*net.TCPAddr).Port,
+			"uuid": "92d696db-0166-464e-91bb-b65f72b3d665",
+		},
+	}}, localNetwork{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}
+	pc, err := engine.Get("vless").ListenPacket(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if _, err := pc.WriteTo([]byte("ping"), target); err != nil {
+		t.Fatal(err)
+	}
+	// UplinkOnly timeout is 1s; closing the downlink writer must unblock ReadFrom far sooner.
+	if err := pc.SetReadDeadline(time.Now().Add(400 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [64]byte
+	if _, _, err := pc.ReadFrom(buf[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadFrom after peer half-close = %v, want io.EOF", err)
+	}
+}
+
 func TestHysteria2DialFailureClassifiesRecoverableErrors(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

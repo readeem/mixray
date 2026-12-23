@@ -20,6 +20,7 @@ import (
 	"github.com/readeem/mixray/component/proxydialer"
 	"github.com/readeem/mixray/component/resolver"
 	C "github.com/readeem/mixray/constant"
+	P "github.com/readeem/mixray/constant/provider"
 	"github.com/readeem/mixray/log"
 	"github.com/readeem/mixray/tunnel"
 )
@@ -128,6 +129,45 @@ func Stop(proxies map[string]C.Proxy) {
 		seen[bo.batch] = struct{}{}
 		bo.batch.stop()
 	}
+}
+
+// Reset detaches every active Xray outbound batch in proxies and providers
+// synchronously so subsequent dials start fresh, and closes the old engines
+// asynchronously so network-change callbacks do not block on session teardown.
+func Reset(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
+	seen := make(map[*outboundBatch]struct{})
+	var engines []*Outbounds
+	collect := func(proxy C.Proxy) {
+		bo := batchOf(proxy)
+		if bo == nil {
+			return
+		}
+		if _, ok := seen[bo.batch]; ok {
+			return
+		}
+		seen[bo.batch] = struct{}{}
+		if engine := bo.batch.detach(); engine != nil {
+			engines = append(engines, engine)
+		}
+	}
+	for _, proxy := range proxies {
+		collect(proxy)
+	}
+	for _, provider := range providers {
+		for _, proxy := range provider.Proxies() {
+			collect(proxy)
+		}
+	}
+	if len(engines) == 0 {
+		return
+	}
+	go func() {
+		for _, engine := range engines {
+			if err := engine.Close(); err != nil {
+				log.Warnln("Closing Xray outbounds: %s", err)
+			}
+		}
+	}()
 }
 
 func RetireProxy(proxy C.Proxy) {
@@ -536,18 +576,21 @@ func (b *outboundBatch) get(name string) (*Outbound, error) {
 	return b.engine.Get(name), nil
 }
 
-func (b *outboundBatch) stop() {
+func (b *outboundBatch) detach() *Outbounds {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	if b.retired {
-		b.mu.Unlock()
-		return
+		return nil
 	}
 	b.started = false
 	b.startErr = nil
 	engine := b.engine
 	b.engine = nil
-	b.mu.Unlock()
-	if engine != nil {
+	return engine
+}
+
+func (b *outboundBatch) stop() {
+	if engine := b.detach(); engine != nil {
 		if err := engine.Close(); err != nil {
 			log.Warnln("Closing Xray outbounds: %s", err)
 		}
@@ -602,9 +645,10 @@ func (p *batchedOutbound) ListenPacketContext(ctx context.Context, metadata *C.M
 	return proxy.ListenPacketContext(ctx, metadata)
 }
 
+var _ outbound.ConnectionResetter = (*batchedOutbound)(nil)
+
 func (p *batchedOutbound) ResetConnection() {
-	p.batch.stop()
-	if resetter, ok := p.ProxyAdapter.(interface{ ResetConnection() }); ok {
+	if resetter, ok := p.ProxyAdapter.(outbound.ConnectionResetter); ok {
 		resetter.ResetConnection()
 	}
 }

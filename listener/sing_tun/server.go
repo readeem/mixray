@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"github.com/readeem/mixray/adapter/inbound"
+	"github.com/readeem/mixray/adapter/outbound"
+	"github.com/readeem/mixray/adapter/xray"
 	"github.com/readeem/mixray/component/dialer"
 	"github.com/readeem/mixray/component/iface"
 	"github.com/readeem/mixray/component/resolver"
@@ -706,24 +708,39 @@ func resetProxyConnections(tunnel C.Tunnel) {
 	if tunnel == nil {
 		return
 	}
+	var proxies map[string]C.Proxy
+	if t, ok := tunnel.(interface{ Proxies() map[string]C.Proxy }); ok {
+		proxies = t.Proxies()
+	}
+	var providers map[string]P.ProxyProvider
+	if t, ok := tunnel.(interface{ Providers() map[string]P.ProxyProvider }); ok {
+		providers = t.Providers()
+	}
+	xray.Reset(proxies, providers)
+
+	seen := make(map[C.ProxyAdapter]struct{})
 	reset := func(proxy C.Proxy) {
 		if proxy == nil {
 			return
 		}
-		if resetter, ok := proxy.Adapter().(interface{ ResetConnection() }); ok {
-			resetter.ResetConnection()
+		adapter := proxy.Adapter()
+		if adapter == nil {
+			return
+		}
+		if _, ok := seen[adapter]; ok {
+			return
+		}
+		seen[adapter] = struct{}{}
+		if resetter, ok := adapter.(outbound.ConnectionResetter); ok {
+			go resetter.ResetConnection()
 		}
 	}
-	if t, ok := tunnel.(interface{ Proxies() map[string]C.Proxy }); ok {
-		for _, proxy := range t.Proxies() {
+	for _, proxy := range proxies {
+		reset(proxy)
+	}
+	for _, provider := range providers {
+		for _, proxy := range provider.Proxies() {
 			reset(proxy)
-		}
-	}
-	if t, ok := tunnel.(interface{ Providers() map[string]P.ProxyProvider }); ok {
-		for _, provider := range t.Providers() {
-			for _, proxy := range provider.Proxies() {
-				reset(proxy)
-			}
 		}
 	}
 }

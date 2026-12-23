@@ -10,6 +10,7 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"os"
 	"slices"
 	"testing"
 	"time"
@@ -203,7 +204,7 @@ func TestStopClosesAndAllowsRestart(t *testing.T) {
 	}
 }
 
-func TestResetConnectionClosesActiveEngineAndReconnects(t *testing.T) {
+func TestResetClosesActiveEngineAndReconnects(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -221,15 +222,36 @@ func TestResetConnectionClosesActiveEngineAndReconnects(t *testing.T) {
 	}()
 	restoreEngine(t, C.EngineXray)
 
-	mapping := map[string]any{
-		"name": "plain", "type": "vless", "server": "127.0.0.1", "port": listener.Addr().(*net.TCPAddr).Port,
+	port := listener.Addr().(*net.TCPAddr).Port
+	mappingA := map[string]any{
+		"name": "plain-a", "type": "vless", "server": "127.0.0.1", "port": port,
 		"uuid": "92d696db-0166-464e-91bb-b65f72b3d665",
 	}
-	proxy := prepareProxy(t, mapping, PrepareBatches(false))
+	mappingB := map[string]any{
+		"name": "plain-b", "type": "vless", "server": "127.0.0.1", "port": port,
+		"uuid": "92d696db-0166-464e-91bb-b65f72b3d665",
+	}
+	proxyA, err := adapter.ParseProxy(mappingA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyB, err := adapter.ParseProxy(mappingB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	PrepareBatches(false)([]ParsedProxy{
+		{Proxy: proxyA, Mapping: mappingA},
+		{Proxy: proxyB, Mapping: mappingB},
+	})
+	t.Cleanup(func() {
+		RetireProxy(proxyA)
+		proxyA.Close()
+		proxyB.Close()
+	})
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 
-	first, err := proxy.DialContext(ctx, &C.Metadata{Host: "example.test", DstPort: 80})
+	first, err := proxyA.DialContext(ctx, &C.Metadata{Host: "example.test", DstPort: 80})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -237,21 +259,17 @@ func TestResetConnectionClosesActiveEngineAndReconnects(t *testing.T) {
 	firstPeer := <-accepted
 	defer firstPeer.Close()
 
-	resetter, ok := proxy.Adapter().(interface{ ResetConnection() })
-	if !ok {
-		t.Fatal("wrapped proxy adapter does not implement ResetConnection")
-	}
-	resetter.ResetConnection()
+	Reset(map[string]C.Proxy{"plain-a": proxyA, "plain-b": proxyB}, nil)
 
 	first.SetReadDeadline(time.Now().Add(time.Second))
 	var b [1]byte
-	if _, err := first.Read(b[:]); err == nil {
-		t.Fatal("connection remained open after ResetConnection")
+	if _, err := first.Read(b[:]); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("connection remained open after Reset: %v", err)
 	}
 
-	second, err := proxy.DialContext(ctx, &C.Metadata{Host: "example.test", DstPort: 80})
+	second, err := proxyB.DialContext(ctx, &C.Metadata{Host: "example.test", DstPort: 80})
 	if err != nil {
-		t.Fatalf("DialContext after ResetConnection: %v", err)
+		t.Fatalf("DialContext after Reset: %v", err)
 	}
 	defer second.Close()
 	secondPeer := <-accepted

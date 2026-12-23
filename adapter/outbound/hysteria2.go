@@ -111,6 +111,8 @@ func (h *Hysteria2) ListenPacketContext(ctx context.Context, metadata *C.Metadat
 	return NewPacketConn(N.NewThreadSafePacketConn(pc), h), nil
 }
 
+var _ ConnectionResetter = (*Hysteria2)(nil)
+
 func (h *Hysteria2) ResetConnection() {
 	if h.client != nil {
 		_ = h.client.CloseWithError(errors.New("network changed"))
