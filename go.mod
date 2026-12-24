@@ -7,7 +7,7 @@ require (
 	github.com/bahlo/generic-list-go v0.2.0
 	github.com/coreos/go-iptables v0.8.0
 	github.com/dlclark/regexp2 v1.12.0
-	github.com/easytier/easytier/easytier-go v0.0.0-20261222141028-23415424bae1
+	github.com/easytier/easytier/easytier-go v0.0.0-20261224165631-08f0c3f81a31
 	github.com/enfein/mieru/v3 v3.40.0
 	github.com/ghodss/yaml v1.0.1-0.20220118164431-d8423dcdf344
 	github.com/gobwas/ws v1.5.0
