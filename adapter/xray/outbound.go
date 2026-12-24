@@ -319,6 +319,13 @@ func (d *systemDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Des
 	}
 	if dest.Network == xnet.Network_UDP {
 		packet, address, err := policy.network.ListenPacket(dial, dest.NetAddr(), policy.options)
+		if attempt != nil {
+			if err == nil {
+				attempt.opened.Store(true)
+			} else if isRecoverableDialError(err) {
+				attempt.failed.Store(true)
+			}
+		}
 		if err != nil {
 			return nil, err
 		}

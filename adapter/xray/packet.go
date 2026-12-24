@@ -3,15 +3,20 @@ package xray
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
+	"os"
 	"sync"
 	"time"
 
+	"github.com/readeem/mixray/common/net/deadline"
 	"github.com/readeem/mixray/internal/xray-core/common/buf"
 	xnet "github.com/readeem/mixray/internal/xray-core/common/net"
 	"github.com/readeem/mixray/internal/xray-core/transport"
 	"github.com/readeem/mixray/internal/xray-core/transport/pipe"
 )
+
+const packetQueueLimit = 256 * 1024
 
 func (o *Outbound) ListenPacket(ctx context.Context, addr *net.UDPAddr) (net.PacketConn, error) {
 	if err := ctx.Err(); err != nil {
@@ -19,28 +24,89 @@ func (o *Outbound) ListenPacket(ctx context.Context, addr *net.UDPAddr) (net.Pac
 	}
 	dest := xnet.DestinationFromAddr(addr)
 	run, cancel, handler := o.session(ctx, dest)
-	up, writer := pipe.New(pipe.WithSizeLimit(256*1024), pipe.DiscardOverflow())
-	reader, down := pipe.New(pipe.WithSizeLimit(256*1024), pipe.DiscardOverflow())
-	p := &packetConn{reader: reader, writer: writer, cancel: cancel, target: dest, local: &net.UDPAddr{}}
+	up, writer := pipe.New(pipe.WithSizeLimit(packetQueueLimit), pipe.DiscardOverflow())
+	p := &packetConn{
+		writer:       writer,
+		cancel:       cancel,
+		target:       dest,
+		local:        &net.UDPAddr{},
+		notify:       make(chan struct{}, 1),
+		done:         make(chan struct{}),
+		readDeadline: deadline.MakePipeDeadline(),
+	}
 	go func() {
 		stop := context.AfterFunc(run, func() { p.Close() })
 		defer cancel()
 		defer stop()
 		defer writer.Interrupt()
-		defer down.Close()
-		handler.GetOutbound().Process(run, &transport.Link{Reader: up, Writer: down}, handler)
+		defer p.closeDown()
+		handler.GetOutbound().Process(run, &transport.Link{Reader: up, Writer: packetWriter{p}}, handler)
 	}()
 	return p, nil
 }
 
+type packetWriter struct {
+	conn *packetConn
+}
+
+func (w packetWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	return w.conn.enqueue(mb)
+}
+
+func (w packetWriter) Close() error {
+	w.conn.closeDown()
+	return nil
+}
+
 type packetConn struct {
-	reader  *pipe.Reader
-	writer  *pipe.Writer
-	cancel  context.CancelFunc
-	target  xnet.Destination
-	local   *net.UDPAddr
-	mu      sync.Mutex
-	pending buf.MultiBuffer
+	writer       *pipe.Writer
+	cancel       context.CancelFunc
+	target       xnet.Destination
+	local        *net.UDPAddr
+	notify       chan struct{}
+	done         chan struct{}
+	doneOnce     sync.Once
+	readDeadline deadline.PipeDeadline
+
+	mu          sync.Mutex
+	pending     buf.MultiBuffer
+	head        int
+	queuedBytes int32
+	closed      bool
+	interrupted bool
+}
+
+func (c *packetConn) enqueue(mb buf.MultiBuffer) error {
+	if mb.IsEmpty() {
+		return nil
+	}
+	c.mu.Lock()
+	if c.closed || c.interrupted {
+		c.mu.Unlock()
+		buf.ReleaseMulti(mb)
+		return io.ErrClosedPipe
+	}
+	size := mb.Len()
+	if c.queuedBytes+size > packetQueueLimit {
+		c.mu.Unlock()
+		buf.ReleaseMulti(mb)
+		return nil
+	}
+	c.pending = append(c.pending, mb...)
+	c.queuedBytes += size
+	c.mu.Unlock()
+	select {
+	case c.notify <- struct{}{}:
+	default:
+	}
+	return nil
+}
+
+func (c *packetConn) closeDown() {
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	c.doneOnce.Do(func() { close(c.done) })
 }
 
 func (c *packetConn) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -57,43 +123,89 @@ func (c *packetConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return len(p), nil
 }
 
-func (c *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
+func (c *packetConn) pop() (*buf.Buffer, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if len(c.pending) == 0 {
-		b, err := c.reader.ReadMultiBuffer()
+	if c.interrupted {
+		return nil, io.ErrClosedPipe
+	}
+	if c.head == len(c.pending) {
+		if c.closed {
+			return nil, io.EOF
+		}
+		return nil, nil
+	}
+	b := c.pending[c.head]
+	c.pending[c.head] = nil
+	c.head++
+	if c.head == len(c.pending) {
+		c.pending = c.pending[:0]
+		c.head = 0
+	} else if c.head >= 64 && c.head*2 >= len(c.pending) {
+		n := copy(c.pending, c.pending[c.head:])
+		clear(c.pending[n:])
+		c.pending = c.pending[:n]
+		c.head = 0
+	}
+	c.queuedBytes -= b.Len()
+	return b, nil
+}
+
+func (c *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
+	for {
+		select {
+		case <-c.readDeadline.Wait():
+			return 0, nil, os.ErrDeadlineExceeded
+		default:
+		}
+		b, err := c.pop()
 		if err != nil {
 			return 0, nil, err
 		}
-		c.pending = b
+		if b != nil {
+			defer b.Release()
+			source := c.target
+			if b.UDP != nil {
+				source = *b.UDP
+			}
+			if source.Address.Family().IsDomain() {
+				source = c.target
+			}
+			return copy(p, b.Bytes()), &net.UDPAddr{IP: source.Address.IP(), Port: int(source.Port)}, nil
+		}
+		select {
+		case <-c.notify:
+		case <-c.done:
+		case <-c.readDeadline.Wait():
+			return 0, nil, os.ErrDeadlineExceeded
+		}
 	}
-	b := c.pending[0]
-	c.pending[0] = nil
-	c.pending = c.pending[1:]
-	defer b.Release()
-	source := c.target
-	if b.UDP != nil {
-		source = *b.UDP
-	}
-	if source.Address.Family().IsDomain() {
-		source = c.target
-	}
-	return copy(p, b.Bytes()), &net.UDPAddr{IP: source.Address.IP(), Port: int(source.Port)}, nil
 }
 
 func (c *packetConn) Close() error {
 	c.cancel()
-	c.reader.Interrupt()
 	c.writer.Interrupt()
+	c.readDeadline.Set(time.Time{})
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.pending = buf.ReleaseMulti(c.pending)
+	c.interrupted = true
+	c.pending = buf.ReleaseMulti(c.pending[c.head:])
+	c.head = 0
+	c.queuedBytes = 0
+	c.mu.Unlock()
+	c.doneOnce.Do(func() { close(c.done) })
 	return nil
 }
 
-// mihomo's outbound packet adapter supplies deadlines. Overflow drops UDP
-// packets and never blocks a caller on an Xray transport.
-func (c *packetConn) SetDeadline(time.Time) error      { return nil }
-func (c *packetConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *packetConn) SetDeadline(t time.Time) error {
+	c.readDeadline.Set(t)
+	return nil
+}
+
+func (c *packetConn) SetReadDeadline(t time.Time) error {
+	c.readDeadline.Set(t)
+	return nil
+}
+
+// Overflow drops UDP packets and never blocks a caller on an Xray transport.
 func (c *packetConn) SetWriteDeadline(time.Time) error { return nil }
 func (c *packetConn) LocalAddr() net.Addr              { return c.local }

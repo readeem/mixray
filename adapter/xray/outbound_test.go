@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -14,13 +15,18 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/readeem/mixray/adapter"
+	"github.com/readeem/mixray/adapter/outbound"
 	"github.com/readeem/mixray/adapter/xray"
+	C "github.com/readeem/mixray/constant"
 	xcore "github.com/readeem/mixray/internal/xray-core/core"
 	"github.com/readeem/mixray/internal/xray-core/infra/conf"
 	_ "github.com/readeem/mixray/internal/xray-core/proxy/freedom"
+	"github.com/readeem/mixray/tunnel"
 )
 
 func TestHysteria2CarriesStreamsAndDatagrams(t *testing.T) {
@@ -684,4 +690,264 @@ func (localNetwork) ListenPacket(ctx context.Context, address string, _ xray.Soc
 	}
 	conn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
 	return conn, target, err
+}
+
+func TestChainedHysteria2RecoversAfterOutageAndHonorsReadDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	certServer := httptest.NewTLSServer(nil)
+	cert := certServer.TLS.Certificates[0]
+	roots := certServer.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+	certServer.Close()
+	pemCert := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
+	der, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pemKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
+
+	startHysteria2 := func() int {
+		holder, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		port := holder.LocalAddr().(*net.UDPAddr).Port
+		holder.Close()
+		startServer(t, map[string]any{
+			"inbounds": []any{map[string]any{
+				"listen": "127.0.0.1", "port": port, "protocol": "hysteria",
+				"settings": map[string]any{"version": 2, "users": []any{map[string]string{"auth": "test"}}},
+				"streamSettings": map[string]any{
+					"network": "hysteria", "security": "tls",
+					"hysteriaSettings": map[string]int{"version": 2},
+					"tlsSettings": map[string]any{"certificates": []any{map[string]any{
+						"certificate": []string{string(pemCert)}, "key": []string{string(pemKey)},
+					}}, "alpn": []string{"h3"}},
+				},
+			}},
+		})
+		return port
+	}
+
+	outerPort := startHysteria2()
+	innerPort := startHysteria2()
+
+	origin, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var originWG sync.WaitGroup
+	defer func() { origin.Close(); originWG.Wait() }()
+	originWG.Go(func() {
+		for {
+			conn, err := origin.Accept()
+			if err != nil {
+				return
+			}
+			originWG.Go(func() {
+				defer conn.Close()
+				conn.SetDeadline(time.Now().Add(10 * time.Second))
+				io.CopyN(conn, conn, 4)
+			})
+		}
+	})
+
+	var dropOuter atomic.Bool
+	dropOuter.Store(true)
+	specs := []xray.ProxySpec{
+		{Name: "outer", Type: "hysteria2", Options: map[string]any{"server": "127.0.0.1", "port": outerPort, "password": "test", "sni": "127.0.0.1"}},
+		{Name: "inner", Type: "hysteria2", Options: map[string]any{"server": "127.0.0.1", "port": innerPort, "password": "test", "sni": "127.0.0.1", "dialer-proxy": "outer"}},
+	}
+	engine, err := xray.New(specs, &blackoutNetwork{drop: &dropOuter}, roots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	baseOuter, err := outbound.NewHysteria2(outbound.Hysteria2Option{
+		Name: "outer", Server: "127.0.0.1", Port: outerPort, Password: "test",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prev := tunnel.Proxies()
+	tunnel.UpdateProxies(map[string]C.Proxy{"outer": adapter.NewProxy(xray.Wrap(baseOuter, engine.Get("outer")))}, nil)
+	t.Cleanup(func() { tunnel.UpdateProxies(prev, nil) })
+
+	targetPort := uint16(origin.Addr().(*net.TCPAddr).Port)
+	outageCtx, cancelOutage := context.WithTimeout(ctx, 400*time.Millisecond)
+	_, err = engine.Get("inner").DialContext(outageCtx, "127.0.0.1", targetPort)
+	cancelOutage()
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("dial during outage = %v, want context.DeadlineExceeded", err)
+	}
+
+	dropOuter.Store(false)
+	conn, err := engine.Get("inner").DialContext(ctx, "127.0.0.1", targetPort)
+	if err != nil {
+		t.Fatalf("dial after outage recovery failed (possible quic.Transport.Close deadlock): %v", err)
+	}
+	defer conn.Close()
+	conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := conn.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	var echo [4]byte
+	if _, err := io.ReadFull(conn, echo[:]); err != nil || string(echo[:]) != "ping" {
+		t.Fatalf("TCP echo after recovery = %q, %v", echo, err)
+	}
+
+	// Verify SetReadDeadline unblocks an active ReadFrom on xray.packetConn.
+	udpTarget := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}
+	pc, err := engine.Get("outer").ListenPacket(ctx, udpTarget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	readErr := make(chan error, 1)
+	go func() {
+		var buf [64]byte
+		_, _, err := pc.ReadFrom(buf[:])
+		readErr <- err
+	}()
+	if err := pc.SetReadDeadline(time.Now().Add(20 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-readErr:
+		if !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("ReadFrom after SetReadDeadline = %v, want os.ErrDeadlineExceeded", err)
+		}
+	case <-ctx.Done():
+		t.Fatal("ReadFrom did not unblock after SetReadDeadline")
+	}
+}
+
+func TestPacketConnPropagatesDownlinkEOFImmediately(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var req [64]byte
+		_, _ = conn.Read(req[:])
+		// VLESS response header (version=0, addonsLen=0), then half-close downlink.
+		_, _ = conn.Write([]byte{0, 0})
+		_ = conn.(*net.TCPConn).CloseWrite()
+		<-ctx.Done()
+	}()
+
+	engine, err := xray.New([]xray.ProxySpec{{
+		Name: "vless", Type: "vless",
+		Options: map[string]any{
+			"server": "127.0.0.1", "port": listener.Addr().(*net.TCPAddr).Port,
+			"uuid": "92d696db-0166-464e-91bb-b65f72b3d665",
+		},
+	}}, localNetwork{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 9}
+	pc, err := engine.Get("vless").ListenPacket(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if _, err := pc.WriteTo([]byte("ping"), target); err != nil {
+		t.Fatal(err)
+	}
+	// UplinkOnly timeout is 1s; closing the downlink writer must unblock ReadFrom far sooner.
+	if err := pc.SetReadDeadline(time.Now().Add(400 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [64]byte
+	if _, _, err := pc.ReadFrom(buf[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("ReadFrom after peer half-close = %v, want io.EOF", err)
+	}
+}
+
+func TestHysteria2DialFailureClassifiesRecoverableErrors(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	for _, tc := range []struct {
+		name            string
+		err             error
+		wantRecoverable bool
+	}{
+		{name: "network unreachable", err: &net.OpError{Op: "dial", Net: "udp", Err: errors.New("network is unreachable")}, wantRecoverable: true},
+		{name: "nxdomain", err: &net.DNSError{Name: "missing.example", IsNotFound: true}, wantRecoverable: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine, err := xray.New([]xray.ProxySpec{{
+				Name: "h2", Type: "hysteria2",
+				Options: map[string]any{"server": "127.0.0.1", "port": 443, "password": "test", "sni": "127.0.0.1"},
+			}}, failingPacketNetwork{err: tc.err}, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer engine.Close()
+			_, err = engine.Get("h2").DialContext(ctx, "127.0.0.1", 443)
+			if err == nil {
+				t.Fatal("DialContext succeeded unexpectedly")
+			}
+			var opErr *net.OpError
+			if got := errors.As(err, &opErr); got != tc.wantRecoverable {
+				t.Fatalf("errors.As(*net.OpError) for %v = %v, want %v", err, got, tc.wantRecoverable)
+			}
+		})
+	}
+}
+
+type blackoutNetwork struct {
+	xray.MihomoNetwork
+	drop *atomic.Bool
+}
+
+func (n *blackoutNetwork) ListenPacket(ctx context.Context, address string, options xray.SocketOptions) (net.PacketConn, *net.UDPAddr, error) {
+	if options.DialerProxy != "" {
+		return n.MihomoNetwork.ListenPacket(ctx, address, options)
+	}
+	target, err := net.ResolveUDPAddr("udp", address)
+	if err != nil {
+		return nil, nil, err
+	}
+	conn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
+	if err != nil {
+		return nil, nil, err
+	}
+	return &blackoutPacketConn{PacketConn: conn, drop: n.drop}, target, nil
+}
+
+type blackoutPacketConn struct {
+	net.PacketConn
+	drop *atomic.Bool
+}
+
+func (c *blackoutPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c.drop.Load() {
+		return len(p), nil
+	}
+	return c.PacketConn.WriteTo(p, addr)
+}
+
+type failingPacketNetwork struct {
+	localNetwork
+	err error
+}
+
+func (n failingPacketNetwork) ListenPacket(context.Context, string, xray.SocketOptions) (net.PacketConn, *net.UDPAddr, error) {
+	return nil, nil, n.err
 }
