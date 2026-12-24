@@ -126,6 +126,14 @@ func (t *Tuic) dial(ctx context.Context) (quicConn *quic.Conn, err error) {
 	return quicConn, nil
 }
 
+var _ ConnectionResetter = (*Tuic)(nil)
+
+func (t *Tuic) ResetConnection() {
+	if t.client != nil {
+		t.client.ResetConnection()
+	}
+}
+
 // ProxyInfo implements C.ProxyAdapter
 func (t *Tuic) ProxyInfo() C.ProxyInfo {
 	info := t.Base.ProxyInfo()

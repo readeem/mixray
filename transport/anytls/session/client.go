@@ -101,8 +101,10 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 				session.Close()
 			default:
 				c.idleSessionLock.Lock()
-				session.idleSince = time.Now()
-				c.idleSession.Insert(math.MaxUint64-session.seq, session)
+				if !session.IsClosed() {
+					session.idleSince = time.Now()
+					c.idleSession.Insert(math.MaxUint64-session.seq, session)
+				}
 				c.idleSessionLock.Unlock()
 			}
 		}
@@ -113,13 +115,16 @@ func (c *Client) CreateStream(ctx context.Context) (net.Conn, error) {
 
 func (c *Client) getIdleSession() (idle *Session) {
 	c.idleSessionLock.Lock()
-	if !c.idleSession.IsEmpty() {
+	defer c.idleSessionLock.Unlock()
+	for !c.idleSession.IsEmpty() {
 		it := c.idleSession.Iterate()
-		idle = it.Value()
+		candidate := it.Value()
 		c.idleSession.Remove(it.Key())
+		if !candidate.IsClosed() {
+			return candidate
+		}
 	}
-	c.idleSessionLock.Unlock()
-	return
+	return nil
 }
 
 func (c *Client) createSession(ctx context.Context) (*Session, error) {
@@ -150,21 +155,23 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 	return session, nil
 }
 
-func (c *Client) Close() error {
-	c.dieCancel()
-
+func (c *Client) ResetConnection() {
 	c.sessionsLock.Lock()
-	sessionToClose := make([]*Session, 0, len(c.sessions))
+	sessionsToClose := make([]*Session, 0, len(c.sessions))
 	for _, session := range c.sessions {
-		sessionToClose = append(sessionToClose, session)
+		sessionsToClose = append(sessionsToClose, session)
 	}
 	c.sessions = make(map[uint64]*Session)
 	c.sessionsLock.Unlock()
 
-	for _, session := range sessionToClose {
+	for _, session := range sessionsToClose {
 		session.Close()
 	}
+}
 
+func (c *Client) Close() error {
+	c.dieCancel()
+	c.ResetConnection()
 	return nil
 }
 

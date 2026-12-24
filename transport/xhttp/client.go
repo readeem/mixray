@@ -230,8 +230,10 @@ func NewTransport(dialRaw DialRawFunc, wrapTLS WrapTLSFunc, dialQUIC DialQUICFun
 }
 
 type Client struct {
+	ctxMu                 sync.RWMutex
 	ctx                   context.Context
 	cancel                context.CancelFunc
+	closed                bool
 	mode                  string
 	cfg                   *Config
 	scMaxEachPostBytes    Range
@@ -295,8 +297,36 @@ func NewClient(cfg *Config, makeTransport TransportMaker, makeDownloadTransport 
 	return client, nil
 }
 
+func (c *Client) context() context.Context {
+	c.ctxMu.RLock()
+	defer c.ctxMu.RUnlock()
+	return c.ctx
+}
+
+func (c *Client) ResetConnection() {
+	c.ctxMu.Lock()
+	if c.closed {
+		c.ctxMu.Unlock()
+		return
+	}
+	oldCancel := c.cancel
+	c.ctx, c.cancel = context.WithCancel(context.Background())
+	c.ctxMu.Unlock()
+	oldCancel()
+	if c.uploadManager != nil {
+		_ = c.uploadManager.Close()
+	}
+	if c.downloadManager != nil {
+		_ = c.downloadManager.Close()
+	}
+}
+
 func (c *Client) Close() error {
-	c.cancel()
+	c.ctxMu.Lock()
+	c.closed = true
+	cancel := c.cancel
+	c.ctxMu.Unlock()
+	cancel()
 	var errs []error
 	if c.uploadManager != nil {
 		err := c.uploadManager.Close()
@@ -341,6 +371,7 @@ func (c *Client) getTransport() (uploadTransport http.RoundTripper, downloadTran
 }
 
 func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
+	parentCtx := c.context()
 	transport, _, err := c.getTransport()
 	if err != nil {
 		return nil, err
@@ -362,7 +393,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 	// which can't be sent because we haven't returned the conn yet.
 	gotConn := make(chan bool, 1)
 
-	reqCtx, reqCancel := context.WithCancel(c.ctx) // reqCtx must alive during conn not closed
+	reqCtx, reqCancel := context.WithCancel(parentCtx) // reqCtx must alive during conn not closed
 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
 	defer stop()                                   // disconnect ctx with reqCtx after dialing
 
@@ -433,6 +464,7 @@ func (c *Client) DialStreamOne(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
+	parentCtx := c.context()
 	uploadTransport, downloadTransport, err := c.getTransport()
 	if err != nil {
 		return nil, err
@@ -463,7 +495,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 	// Async download: avoid blocking on CDN response header buffering
 	gotConn := make(chan bool, 1)
 
-	reqCtx, reqCancel := context.WithCancel(c.ctx) // reqCtx must alive during conn not closed
+	reqCtx, reqCancel := context.WithCancel(parentCtx) // reqCtx must alive during conn not closed
 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
 	defer stop()                                   // disconnect ctx with reqCtx after dialing
 
@@ -576,6 +608,7 @@ func (c *Client) DialStreamUp(ctx context.Context) (net.Conn, error) {
 }
 
 func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
+	parentCtx := c.context()
 	uploadTransport, downloadTransport, err := c.getTransport()
 	if err != nil {
 		return nil, err
@@ -593,7 +626,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 		Path:   downloadCfg.NormalizedPath(),
 	}
 
-	writerCtx, writerCancel := context.WithCancel(c.ctx)
+	writerCtx, writerCancel := context.WithCancel(parentCtx)
 	writer := &PacketUpWriter{
 		ctx:                  writerCtx,
 		cancel:               writerCancel,
@@ -610,7 +643,7 @@ func (c *Client) DialPacketUp(ctx context.Context) (net.Conn, error) {
 	// Async download: avoid blocking on CDN response header buffering
 	gotConn := make(chan bool, 1)
 
-	reqCtx, reqCancel := context.WithCancel(c.ctx) // reqCtx must alive during conn not closed
+	reqCtx, reqCancel := context.WithCancel(parentCtx) // reqCtx must alive during conn not closed
 	stop := contextutils.AfterFunc(ctx, reqCancel) // temporarily connect ctx with reqCtx when dialing
 	defer stop()                                   // disconnect ctx with reqCtx after dialing
 

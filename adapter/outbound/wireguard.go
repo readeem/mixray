@@ -28,6 +28,7 @@ import (
 	amnezia "github.com/metacubex/amneziawg-go/device_v1"
 	"github.com/metacubex/mipstack"
 	wireguard "github.com/metacubex/sing-wireguard"
+	wgconn "github.com/metacubex/wireguard-go/conn"
 	"github.com/metacubex/wireguard-go/device"
 	"github.com/metacubex/wireguard-go/tun"
 
@@ -45,6 +46,27 @@ const (
 type wireguardGoDevice interface {
 	Close()
 	IpcSet(uapiConf string) error
+	BindUpdate() error
+	SendKeepalivesToPeersWithCurrentKeypair()
+}
+
+// syncBind serializes ClientBind.Open against concurrent Send calls during
+// BindUpdate without locking Close, so Close can unblock in-flight sends first.
+type syncBind struct {
+	*wireguard.ClientBind
+	mu sync.RWMutex
+}
+
+func (b *syncBind) Open(port uint16) ([]wgconn.ReceiveFunc, uint16, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.ClientBind.Open(port)
+}
+
+func (b *syncBind) Send(bufs [][]byte, ep wgconn.Endpoint) error {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return b.ClientBind.Send(bufs, ep)
 }
 
 type WireGuard struct {
@@ -564,14 +586,15 @@ func (w *WireGuard) init0(ctx context.Context) (err error) {
 		},
 	}
 	var wgDevice wireguardGoDevice
+	deviceBind := &syncBind{ClientBind: w.bind}
 	if w.option.AmneziaWGOption != nil {
 		if w.option.AmneziaWGOption.Version == 3 {
-			wgDevice = amneziav3.NewDevice(tunDevice, w.bind, logger, w.option.Workers)
+			wgDevice = amneziav3.NewDevice(tunDevice, deviceBind, logger, w.option.Workers)
 		} else {
-			wgDevice = amnezia.NewDevice(tunDevice, w.bind, logger, w.option.Workers)
+			wgDevice = amnezia.NewDevice(tunDevice, deviceBind, logger, w.option.Workers)
 		}
 	} else {
-		wgDevice = device.NewDevice(tunDevice, w.bind, logger, w.option.Workers)
+		wgDevice = device.NewDevice(tunDevice, deviceBind, logger, w.option.Workers)
 	}
 	defer func() {
 		if err != nil {
@@ -800,6 +823,25 @@ func (w *WireGuard) genIpcConf(ctx context.Context, updateOnly bool) (string, er
 		}
 	}
 	return ipcConf, nil
+}
+
+var _ ConnectionResetter = (*WireGuard)(nil)
+
+func (w *WireGuard) ResetConnection() {
+	w.deviceMutex.Lock()
+	wgDevice := w.device
+	closed := w.runCtx.Err() != nil
+	w.deviceMutex.Unlock()
+	if wgDevice != nil && !closed {
+		if err := wgDevice.BindUpdate(); err != nil {
+			log.Warnln("[WG](%s) failed to update bind: %s", w.option.Name, err)
+		} else {
+			wgDevice.SendKeepalivesToPeersWithCurrentKeypair()
+		}
+	}
+	if w.resolver != nil {
+		w.resolver.ResetConnection()
+	}
 }
 
 // Close implements C.ProxyAdapter

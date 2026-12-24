@@ -9,6 +9,7 @@ import (
 
 	N "github.com/readeem/mixray/common/net"
 	C "github.com/readeem/mixray/constant"
+	"github.com/readeem/mixray/transport/tuic/types"
 
 	list "github.com/bahlo/generic-list-go"
 )
@@ -26,7 +27,7 @@ type PoolClient struct {
 
 func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net.Conn, error) {
 	conn, err := t.getClient(false).DialContext(ctx, metadata)
-	if errors.Is(err, TooManyOpenStreams) {
+	if errors.Is(err, TooManyOpenStreams) || errors.Is(err, types.ClientClosed) {
 		conn, err = t.newClient(false).DialContext(ctx, metadata)
 	}
 	if err != nil {
@@ -37,7 +38,7 @@ func (t *PoolClient) DialContext(ctx context.Context, metadata *C.Metadata) (net
 
 func (t *PoolClient) ListenPacket(ctx context.Context, metadata *C.Metadata) (net.PacketConn, error) {
 	pc, err := t.getClient(true).ListenPacket(ctx, metadata)
-	if errors.Is(err, TooManyOpenStreams) {
+	if errors.Is(err, TooManyOpenStreams) || errors.Is(err, types.ClientClosed) {
 		pc, err = t.newClient(true).ListenPacket(ctx, metadata)
 	}
 	if err != nil {
@@ -117,6 +118,25 @@ func (t *PoolClient) getClient(udp bool) Client {
 		bestClient.SetLastVisited(time.Now())
 		return bestClient
 	}
+}
+
+func (t *PoolClient) ResetConnection() {
+	resetList := func(mu *sync.Mutex, clients *list.List[Client]) {
+		mu.Lock()
+		toClose := make([]Client, 0, clients.Len())
+		for it := clients.Front(); it != nil; it = it.Next() {
+			if it.Value != nil {
+				toClose = append(toClose, it.Value)
+			}
+		}
+		clients.Init()
+		mu.Unlock()
+		for _, client := range toClose {
+			client.ForceClose()
+		}
+	}
+	resetList(&t.tcpClientsMutex, &t.tcpClients)
+	resetList(&t.udpClientsMutex, &t.udpClients)
 }
 
 func NewPoolClientV4(clientOption *ClientOptionV4, dialFn DialFunc) *PoolClient {

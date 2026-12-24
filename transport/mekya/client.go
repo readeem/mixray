@@ -70,6 +70,12 @@ func (c *Client) Dial(ctx context.Context) (net.Conn, error) {
 	return &clientConn{Conn: conn, raw: raw}, nil
 }
 
+func (c *Client) ResetConnection() {
+	if rt, ok := c.rt.(interface{ ResetConnections() }); ok {
+		rt.ResetConnections()
+	}
+}
+
 func (c *Client) Close() error {
 	c.once.Do(func() {
 		c.cancel()
@@ -160,6 +166,23 @@ func (r *alpnAwareRoundTripper) RoundTrip(req *http.Request) (*http.Response, er
 		return resp, err
 	}
 	return nil, errUnexpectedALPNTooMany
+}
+
+func (r *alpnAwareRoundTripper) ResetConnections() {
+	r.mu.Lock()
+	if r.pendingConn == nil {
+		r.mu.Unlock()
+		return
+	}
+	pending := r.pendingConn
+	r.pendingConn = make(map[pendingConnKey]*pendingConn)
+	r.mu.Unlock()
+
+	for _, conn := range pending {
+		conn.close()
+	}
+	httputils.CloseTransport(r.h1)
+	httputils.CloseTransport(r.h2)
 }
 
 func (r *alpnAwareRoundTripper) Close() error {

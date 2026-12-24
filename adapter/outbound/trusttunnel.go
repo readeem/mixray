@@ -79,6 +79,14 @@ func (t *TrustTunnel) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
+var _ ConnectionResetter = (*TrustTunnel)(nil)
+
+func (t *TrustTunnel) ResetConnection() {
+	if t.client != nil {
+		t.client.ResetConnections()
+	}
+}
+
 // Close implements C.ProxyAdapter
 func (t *TrustTunnel) Close() error {
 	return t.client.Close()

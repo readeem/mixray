@@ -86,6 +86,14 @@ func (t *AnyTLS) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
+var _ ConnectionResetter = (*AnyTLS)(nil)
+
+func (t *AnyTLS) ResetConnection() {
+	if t.client != nil {
+		t.client.ResetConnection()
+	}
+}
+
 // Close implements C.ProxyAdapter
 func (t *AnyTLS) Close() error {
 	return t.client.Close()

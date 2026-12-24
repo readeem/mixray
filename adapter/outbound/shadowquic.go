@@ -70,6 +70,14 @@ func (s *ShadowQuic) ListenPacketContext(ctx context.Context, metadata *C.Metada
 	return NewPacketConn(pc, s), nil
 }
 
+var _ ConnectionResetter = (*ShadowQuic)(nil)
+
+func (s *ShadowQuic) ResetConnection() {
+	if s.client != nil {
+		s.client.ResetConnection()
+	}
+}
+
 func (s *ShadowQuic) Close() error {
 	if s.client != nil {
 		return s.client.Close()

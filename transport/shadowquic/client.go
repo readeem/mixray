@@ -137,13 +137,25 @@ func (c *Client) ListenPacket(ctx context.Context, metadata *C.Metadata) (net.Pa
 	return newAssociation(state, stream, mode), nil
 }
 
+func (c *Client) ResetConnection() {
+	c.mu.Lock()
+	conn := c.conn
+	c.conn = nil
+	c.mu.Unlock()
+	if conn != nil {
+		_ = conn.closeWithError(0, "network changed")
+	}
+}
+
 func (c *Client) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	c.closed = true
 	if c.conn != nil {
-		return c.conn.closeWithError(0, "client closed")
+		conn := c.conn
+		c.conn = nil
+		return conn.closeWithError(0, "client closed")
 	}
 	return nil
 }

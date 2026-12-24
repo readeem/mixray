@@ -419,6 +419,17 @@ func (v *Vless) ProxyInfo() C.ProxyInfo {
 	return info
 }
 
+var _ ConnectionResetter = (*Vless)(nil)
+
+func (v *Vless) ResetConnection() {
+	if v.gunClient != nil {
+		_ = v.gunClient.Close()
+	}
+	if v.xhttpClient != nil {
+		v.xhttpClient.ResetConnection()
+	}
+}
+
 // Close implements C.ProxyAdapter
 func (v *Vless) Close() error {
 	var errs []error

@@ -95,7 +95,9 @@ func (c *Client) connectToServer(dialer utils.PacketDialer) error {
 		return fmt.Errorf("auth error: %s", msg)
 	}
 	// All good
+	c.udpSessionMutex.Lock()
 	c.udpSessionMap = make(map[uint32]chan *udpMessage)
+	c.udpSessionMutex.Unlock()
 	go c.handleMessage(qs)
 	c.quicSession = qs
 	return nil
@@ -276,12 +278,22 @@ func (c *Client) DialUDP(dialer utils.PacketDialer) (UDPConn, error) {
 	return pktConn, nil
 }
 
+func (c *Client) ResetConnection() {
+	c.reconnectMutex.Lock()
+	defer c.reconnectMutex.Unlock()
+	if c.quicSession != nil {
+		_ = c.quicSession.CloseWithError(closeErrorCodeGeneric, "network changed")
+		c.quicSession = nil
+	}
+}
+
 func (c *Client) Close() error {
 	c.reconnectMutex.Lock()
 	defer c.reconnectMutex.Unlock()
 	var err error
 	if c.quicSession != nil {
 		err = c.quicSession.CloseWithError(closeErrorCodeGeneric, "")
+		c.quicSession = nil
 	}
 	c.closed = true
 	return err
