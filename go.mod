@@ -39,7 +39,7 @@ require (
 	github.com/metacubex/mhurl v0.1.0
 	github.com/metacubex/mipstack v0.0.0-20261019124225-9a80a07eaeb9
 	github.com/metacubex/mlkem v0.1.0
-	github.com/metacubex/nftables v0.0.0-20260426003805-208c2c1ba2cb
+	github.com/metacubex/nftables 30a69ab87793
 	github.com/metacubex/quic-go v0.61.1-0.20260727080200-2548683b76f4
 	github.com/metacubex/randv2 v0.2.0
 	github.com/metacubex/restls-client-go v0.1.9
