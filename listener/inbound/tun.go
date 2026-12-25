@@ -27,6 +27,7 @@ type TunOption struct {
 	IPRoute2TableIndex                    int            `inbound:"iproute2-table-index,omitempty"`
 	IPRoute2RuleIndex                     int            `inbound:"iproute2-rule-index,omitempty"`
 	AutoRedirect                          bool           `inbound:"auto-redirect,omitempty"`
+	AutoRedirectOutputOnly                bool           `inbound:"auto-redirect-output-only,omitempty"`
 	AutoRedirectInputMark                 uint32         `inbound:"auto-redirect-input-mark,omitempty"`
 	AutoRedirectOutputMark                uint32         `inbound:"auto-redirect-output-mark,omitempty"`
 	AutoRedirectIPRoute2FallbackRuleIndex int            `inbound:"auto-redirect-iproute2-fallback-rule-index,omitempty"`
@@ -110,6 +111,7 @@ func NewTun(options *TunOption) (*Tun, error) {
 			IPRoute2TableIndex:                    options.IPRoute2TableIndex,
 			IPRoute2RuleIndex:                     options.IPRoute2RuleIndex,
 			AutoRedirect:                          options.AutoRedirect,
+			AutoRedirectOutputOnly:                options.AutoRedirectOutputOnly,
 			AutoRedirectInputMark:                 options.AutoRedirectInputMark,
 			AutoRedirectOutputMark:                options.AutoRedirectOutputMark,
 			AutoRedirectIPRoute2FallbackRuleIndex: options.AutoRedirectIPRoute2FallbackRuleIndex,

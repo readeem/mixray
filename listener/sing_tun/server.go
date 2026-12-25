@@ -446,46 +446,69 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 			return nil, E.New("`auto-route` is required by `auto-redirect`")
 		}
 		disableNFTables, dErr := strconv.ParseBool(os.Getenv("DISABLE_NFTABLES"))
-		l.autoRedirect, err = tun.NewAutoRedirect(tun.AutoRedirectOptions{
-			TunOptions:             &tunOptions,
-			Context:                ctx,
-			Handler:                handler.TypeMutation(C.REDIR),
-			Logger:                 log.SingLogger,
-			NetworkMonitor:         l.networkUpdateMonitor,
-			InterfaceFinder:        interfaceFinder,
-			TableName:              "mihomo",
-			DisableNFTables:        dErr == nil && disableNFTables,
-			RouteAddressSet:        &l.routeAddressSet,
-			RouteExcludeAddressSet: &l.routeExcludeAddressSet,
-		})
-		if err != nil {
-			err = E.Cause(err, "initialize auto redirect")
-			return
-		}
-
-		var markMode bool
-		for _, routeAddressSet := range options.RouteAddressSet {
-			rp, loaded := rpTunnel.RuleProviders()[routeAddressSet]
-			if !loaded {
-				err = E.New("parse route-address-set: rule-set not found: ", routeAddressSet)
+		if options.AutoRedirectOutputOnly {
+			if dErr == nil && disableNFTables {
+				err = E.New("`auto-redirect-output-only` requires nftables")
 				return
 			}
-			l.updateRule(rp, false, false)
-			markMode = true
-		}
-		for _, routeExcludeAddressSet := range options.RouteExcludeAddressSet {
-			rp, loaded := rpTunnel.RuleProviders()[routeExcludeAddressSet]
-			if !loaded {
-				err = E.New("parse route-exclude_address-set: rule-set not found: ", routeExcludeAddressSet)
+			if len(options.RouteAddressSet) > 0 || len(options.RouteExcludeAddressSet) > 0 {
+				err = E.New("`auto-redirect-output-only` is not supported with `route-address-set` or `route-exclude-address-set`")
 				return
 			}
-			l.updateRule(rp, true, false)
-			markMode = true
-		}
-		if markMode {
-			tunOptions.AutoRedirectMarkMode = true
-		}
+			if len(options.LoopbackAddress) > 0 {
+				err = E.New("`auto-redirect-output-only` is not supported with `loopback-address`")
+				return
+			}
+			if len(tunOptions.IncludeInterface) > 0 && !slices.Contains(tunOptions.IncludeInterface, "lo") || slices.Contains(tunOptions.ExcludeInterface, "lo") {
+				err = E.New("`auto-redirect-output-only` cannot exclude `lo`")
+				return
+			}
+			l.autoRedirect, err = newOutputRedirect(ctx, &tunOptions, handler.TypeMutation(C.REDIR), log.SingLogger, "mihomo")
+			if err != nil {
+				err = E.Cause(err, "initialize auto redirect")
+				return
+			}
+		} else {
+			l.autoRedirect, err = tun.NewAutoRedirect(tun.AutoRedirectOptions{
+				TunOptions:             &tunOptions,
+				Context:                ctx,
+				Handler:                handler.TypeMutation(C.REDIR),
+				Logger:                 log.SingLogger,
+				NetworkMonitor:         l.networkUpdateMonitor,
+				InterfaceFinder:        interfaceFinder,
+				TableName:              "mihomo",
+				DisableNFTables:        dErr == nil && disableNFTables,
+				RouteAddressSet:        &l.routeAddressSet,
+				RouteExcludeAddressSet: &l.routeExcludeAddressSet,
+			})
+			if err != nil {
+				err = E.Cause(err, "initialize auto redirect")
+				return
+			}
 
+			var markMode bool
+			for _, routeAddressSet := range options.RouteAddressSet {
+				rp, loaded := rpTunnel.RuleProviders()[routeAddressSet]
+				if !loaded {
+					err = E.New("parse route-address-set: rule-set not found: ", routeAddressSet)
+					return
+				}
+				l.updateRule(rp, false, false)
+				markMode = true
+			}
+			for _, routeExcludeAddressSet := range options.RouteExcludeAddressSet {
+				rp, loaded := rpTunnel.RuleProviders()[routeExcludeAddressSet]
+				if !loaded {
+					err = E.New("parse route-exclude_address-set: rule-set not found: ", routeExcludeAddressSet)
+					return
+				}
+				l.updateRule(rp, true, false)
+				markMode = true
+			}
+			if markMode {
+				tunOptions.AutoRedirectMarkMode = true
+			}
+		}
 	}
 
 	err = l.buildAndroidRules(&tunOptions)
