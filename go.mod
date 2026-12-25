@@ -145,10 +145,11 @@ require (
 	github.com/molecule-man/go-brrr v1.2.0 // indirect
 	github.com/oasisprotocol/deoxysii v0.0.0-20220228165953-2091330c22b7 // indirect
 	github.com/pierrec/lz4/v4 v4.1.35 // indirect
-	github.com/pion/dtls/v3 v3.1.16 // indirect
+	github.com/pion/dtls/v3 v3.1.5 // indirect
+	github.com/pion/dtls/v4 v4.0.4 // indirect
 	github.com/pion/logging v0.2.4 // indirect
 	github.com/pion/transport/v4 v4.1.3 // indirect
-	github.com/pion/transport/v5 v5.0.0 // indirect
+	github.com/pion/transport/v5 v5.1.7 // indirect
 	github.com/quic-go/qpack v0.6.0 // indirect
 	github.com/safchain/ethtool v0.3.0 // indirect
 	github.com/sagernet/netlink v0.0.0-20261125120807-b006b90aa077 // indirect
