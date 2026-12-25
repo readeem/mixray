@@ -542,7 +542,7 @@ func New(options LC.Tun, tunnel C.Tunnel, additions ...inbound.Addition) (l *Lis
 	}
 	l.tunIf = tunIf
 
-	tunStack, err := tun.NewStack(strings.ToLower(options.Stack.String()), stackOptions)
+	tunStack, err := newTunStack(strings.ToLower(options.Stack.String()), stackOptions)
 	if err != nil {
 		return
 	}

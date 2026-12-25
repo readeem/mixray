@@ -878,6 +878,106 @@ func TestPacketConnPropagatesDownlinkEOFImmediately(t *testing.T) {
 	}
 }
 
+func TestPacketConnWakesMultipleConcurrentReaders(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	const payloadSize = 10_000 // > xray buf.Size (8192), decoded as a 2-buffer MultiBuffer
+	readyToSend := make(chan struct{})
+
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		var req [64]byte
+		if _, err := conn.Read(req[:]); err != nil {
+			return
+		}
+		select {
+		case <-readyToSend:
+		case <-ctx.Done():
+			return
+		}
+		// VLESS response header (version=0, addonsLen=0) followed by one length-prefixed
+		// UDP payload larger than buf.Size so LengthPacketReader emits a 2-buffer batch.
+		frame := make([]byte, 2+2+payloadSize)
+		binary.BigEndian.PutUint16(frame[2:4], payloadSize)
+		for i := range payloadSize {
+			frame[4+i] = byte(i)
+		}
+		_, _ = conn.Write(frame)
+		<-ctx.Done()
+	}()
+
+	engine, err := xray.New([]xray.ProxySpec{{
+		Name: "vless", Type: "vless",
+		Options: map[string]any{
+			"server": "127.0.0.1", "port": listener.Addr().(*net.TCPAddr).Port,
+			"uuid": "92d696db-0166-464e-91bb-b65f72b3d665",
+		},
+	}}, localNetwork{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	// Port 53 uses VLESS length-prefixed UDP framing rather than XUDP mux.
+	target := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 53}
+	pc, err := engine.Get("vless").ListenPacket(ctx, target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pc.Close()
+	if err := pc.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+
+	type readResult struct {
+		n   int
+		err error
+	}
+	results := make(chan readResult, 2)
+	started := make(chan struct{}, 2)
+	for range 2 {
+		go func() {
+			buf := make([]byte, 9000)
+			started <- struct{}{}
+			n, _, err := pc.ReadFrom(buf)
+			results <- readResult{n: n, err: err}
+		}()
+	}
+	<-started
+	<-started
+
+	if _, err := pc.WriteTo([]byte("ping"), target); err != nil {
+		t.Fatal(err)
+	}
+	close(readyToSend)
+
+	var total int
+	for i := range 2 {
+		select {
+		case res := <-results:
+			if res.err != nil {
+				t.Fatalf("reader %d error = %v", i, res.err)
+			}
+			total += res.n
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for reader %d", i)
+		}
+	}
+	if total != payloadSize {
+		t.Fatalf("total bytes read across 2 concurrent readers = %d, want %d", total, payloadSize)
+	}
+}
+
 func TestHysteria2DialFailureClassifiesRecoverableErrors(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
