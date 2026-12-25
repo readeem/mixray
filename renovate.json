@@ -4,7 +4,8 @@
   "baseBranchPatterns": ["main"],
   "dependencyDashboard": { "enabled": false },
   "automerge": true,
-  "platformAutomerge": false,
+  "platformAutomerge": true,
+  "rebaseWhen": "conflicted",
   "gomod": {
     "postUpdateOptions": ["gomodTidy"]
   },
@@ -13,6 +14,18 @@
       "matchManagers": ["gomod"],
       "matchDepTypes": ["indirect"],
       "enabled": true
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchDepTypes": ["require", "indirect"],
+      "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
+      "groupName": "Go dependencies"
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["github.com/metacubex/nftables"],
+      "matchUpdateTypes": ["digest"],
+      "enabled": false
     },
     {
       "matchManagers": ["gomod"],
