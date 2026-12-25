@@ -44,7 +44,7 @@ require (
 	github.com/metacubex/restls-client-go v0.1.9
 	github.com/metacubex/sevenzip v1.6.4
 	github.com/metacubex/sing v0.5.11
-	github.com/metacubex/sing-mux v0.3.12
+	github.com/metacubex/sing-mux v0.3.14
 	github.com/metacubex/sing-shadowsocks v0.2.14
 	github.com/metacubex/sing-shadowsocks2 v0.2.8
 	github.com/metacubex/sing-tun v0.4.30
