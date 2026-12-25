@@ -30,8 +30,7 @@ func (o *Outbound) ListenPacket(ctx context.Context, addr *net.UDPAddr) (net.Pac
 		cancel:       cancel,
 		target:       dest,
 		local:        &net.UDPAddr{},
-		notify:       make(chan struct{}, 1),
-		done:         make(chan struct{}),
+		ready:        make(chan struct{}),
 		readDeadline: deadline.MakePipeDeadline(),
 	}
 	go func() {
@@ -63,12 +62,10 @@ type packetConn struct {
 	cancel       context.CancelFunc
 	target       xnet.Destination
 	local        *net.UDPAddr
-	notify       chan struct{}
-	done         chan struct{}
-	doneOnce     sync.Once
 	readDeadline deadline.PipeDeadline
 
 	mu          sync.Mutex
+	ready       chan struct{} // open iff queue is empty and neither closed nor interrupted
 	pending     buf.MultiBuffer
 	head        int
 	queuedBytes int32
@@ -78,6 +75,7 @@ type packetConn struct {
 
 func (c *packetConn) enqueue(mb buf.MultiBuffer) error {
 	if mb.IsEmpty() {
+		buf.ReleaseMulti(mb)
 		return nil
 	}
 	c.mu.Lock()
@@ -92,21 +90,26 @@ func (c *packetConn) enqueue(mb buf.MultiBuffer) error {
 		buf.ReleaseMulti(mb)
 		return nil
 	}
+	wasEmpty := c.head == len(c.pending)
 	c.pending = append(c.pending, mb...)
 	c.queuedBytes += size
-	c.mu.Unlock()
-	select {
-	case c.notify <- struct{}{}:
-	default:
+	if wasEmpty {
+		close(c.ready)
 	}
+	c.mu.Unlock()
 	return nil
 }
 
 func (c *packetConn) closeDown() {
 	c.mu.Lock()
-	c.closed = true
+	if !c.closed {
+		wasOpen := c.head == len(c.pending) && !c.interrupted
+		c.closed = true
+		if wasOpen {
+			close(c.ready)
+		}
+	}
 	c.mu.Unlock()
-	c.doneOnce.Do(func() { close(c.done) })
 }
 
 func (c *packetConn) WriteTo(p []byte, addr net.Addr) (int, error) {
@@ -123,17 +126,17 @@ func (c *packetConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return len(p), nil
 }
 
-func (c *packetConn) pop() (*buf.Buffer, error) {
+func (c *packetConn) pop() (*buf.Buffer, <-chan struct{}, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.interrupted {
-		return nil, io.ErrClosedPipe
+		return nil, nil, io.ErrClosedPipe
 	}
 	if c.head == len(c.pending) {
 		if c.closed {
-			return nil, io.EOF
+			return nil, nil, io.EOF
 		}
-		return nil, nil
+		return nil, c.ready, nil
 	}
 	b := c.pending[c.head]
 	c.pending[c.head] = nil
@@ -141,6 +144,9 @@ func (c *packetConn) pop() (*buf.Buffer, error) {
 	if c.head == len(c.pending) {
 		c.pending = c.pending[:0]
 		c.head = 0
+		if !c.closed {
+			c.ready = make(chan struct{})
+		}
 	} else if c.head >= 64 && c.head*2 >= len(c.pending) {
 		n := copy(c.pending, c.pending[c.head:])
 		clear(c.pending[n:])
@@ -148,7 +154,7 @@ func (c *packetConn) pop() (*buf.Buffer, error) {
 		c.head = 0
 	}
 	c.queuedBytes -= b.Len()
-	return b, nil
+	return b, nil, nil
 }
 
 func (c *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
@@ -158,7 +164,7 @@ func (c *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			return 0, nil, os.ErrDeadlineExceeded
 		default:
 		}
-		b, err := c.pop()
+		b, wait, err := c.pop()
 		if err != nil {
 			return 0, nil, err
 		}
@@ -174,8 +180,7 @@ func (c *packetConn) ReadFrom(p []byte) (int, net.Addr, error) {
 			return copy(p, b.Bytes()), &net.UDPAddr{IP: source.Address.IP(), Port: int(source.Port)}, nil
 		}
 		select {
-		case <-c.notify:
-		case <-c.done:
+		case <-wait:
 		case <-c.readDeadline.Wait():
 			return 0, nil, os.ErrDeadlineExceeded
 		}
@@ -187,12 +192,15 @@ func (c *packetConn) Close() error {
 	c.writer.Interrupt()
 	c.readDeadline.Set(time.Time{})
 	c.mu.Lock()
+	wasOpen := c.head == len(c.pending) && !c.closed && !c.interrupted
 	c.interrupted = true
 	c.pending = buf.ReleaseMulti(c.pending[c.head:])
 	c.head = 0
 	c.queuedBytes = 0
+	if wasOpen {
+		close(c.ready)
+	}
 	c.mu.Unlock()
-	c.doneOnce.Do(func() { close(c.done) })
 	return nil
 }
 

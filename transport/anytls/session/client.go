@@ -27,6 +27,9 @@ type Client struct {
 	idleSessionLock sync.Mutex
 
 	sessions     map[uint64]*Session
+	sessionsGen  uint64
+	resetCtx     context.Context
+	resetCancel  context.CancelFunc
 	sessionsLock sync.Mutex
 
 	padding *atomic.Pointer[padding.PaddingFactory]
@@ -54,6 +57,7 @@ func NewClient(ctx context.Context, dialOut util.DialOutFunc, _padding *atomic.P
 		c.idleSessionTimeout = time.Second * 30
 	}
 	c.die, c.dieCancel = context.WithCancel(ctx)
+	c.resetCtx, c.resetCancel = context.WithCancel(c.die)
 	c.idleSession = skiplist.NewSkipList[uint64, *Session]()
 	if !c.disableReuse {
 		util.StartRoutine(c.die, idleSessionCheckInterval, c.idleCleanup)
@@ -128,11 +132,33 @@ func (c *Client) getIdleSession() (idle *Session) {
 }
 
 func (c *Client) createSession(ctx context.Context) (*Session, error) {
-	underlying, err := c.dialOut(ctx)
+	c.sessionsLock.Lock()
+	if c.die.Err() != nil {
+		c.sessionsLock.Unlock()
+		return nil, io.ErrClosedPipe
+	}
+	gen := c.sessionsGen
+	genCtx := c.resetCtx
+	c.sessionsLock.Unlock()
+
+	dialCtx, cancelDial := context.WithCancel(ctx)
+	stop := context.AfterFunc(genCtx, cancelDial)
+	underlying, err := c.dialOut(dialCtx)
+	stop()
+	cancelDial()
 	if err != nil {
 		return nil, err
 	}
 
+	c.sessionsLock.Lock()
+	if c.sessionsGen != gen || c.die.Err() != nil {
+		c.sessionsLock.Unlock()
+		_ = underlying.Close()
+		if c.die.Err() != nil {
+			return nil, io.ErrClosedPipe
+		}
+		return nil, context.Canceled
+	}
 	session := NewClientSession(underlying, c.padding, c.clientMetadata)
 	session.seq = c.sessionCounter.Add(1)
 	session.dieHook = func() {
@@ -143,11 +169,11 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 		}
 
 		c.sessionsLock.Lock()
-		delete(c.sessions, session.seq)
+		if c.sessions[session.seq] == session {
+			delete(c.sessions, session.seq)
+		}
 		c.sessionsLock.Unlock()
 	}
-
-	c.sessionsLock.Lock()
 	c.sessions[session.seq] = session
 	c.sessionsLock.Unlock()
 
@@ -157,6 +183,11 @@ func (c *Client) createSession(ctx context.Context) (*Session, error) {
 
 func (c *Client) ResetConnection() {
 	c.sessionsLock.Lock()
+	c.sessionsGen++
+	oldCancel := c.resetCancel
+	if c.die.Err() == nil {
+		c.resetCtx, c.resetCancel = context.WithCancel(c.die)
+	}
 	sessionsToClose := make([]*Session, 0, len(c.sessions))
 	for _, session := range c.sessions {
 		sessionsToClose = append(sessionsToClose, session)
@@ -164,6 +195,7 @@ func (c *Client) ResetConnection() {
 	c.sessions = make(map[uint64]*Session)
 	c.sessionsLock.Unlock()
 
+	oldCancel()
 	for _, session := range sessionsToClose {
 		session.Close()
 	}

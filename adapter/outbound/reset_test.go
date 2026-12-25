@@ -751,6 +751,165 @@ func TestAnyTLSResetConnectionAndReconnect(t *testing.T) {
 	}
 }
 
+type gatedFirstDialer struct {
+	countingDialer
+	dialStarted chan struct{}
+	release     chan struct{}
+	honorCtx    bool
+}
+
+func (d *gatedFirstDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if d.tcpDials.Load() == 0 {
+		if d.honorCtx {
+			d.tcpDials.Add(1)
+			close(d.dialStarted)
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-d.release:
+			}
+			var dialer net.Dialer
+			return dialer.DialContext(ctx, network, address)
+		}
+		conn, err := d.countingDialer.DialContext(ctx, network, address)
+		if err != nil {
+			return nil, err
+		}
+		close(d.dialStarted)
+		<-d.release
+		return conn, nil
+	}
+	return d.countingDialer.DialContext(ctx, network, address)
+}
+
+func TestAnyTLSResetRejectsStaleInFlightDial(t *testing.T) {
+	bundle := newTestCertBundle(t)
+	ln, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
+		Certificates: []tls.Certificate{bundle.tlsCert},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	var padFactory atomic.Pointer[padding.PaddingFactory]
+	padding.UpdatePaddingScheme(padding.DefaultPaddingScheme, &padFactory)
+
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				var preamble [34]byte
+				if _, err := io.ReadFull(conn, preamble[:]); err != nil {
+					return
+				}
+				padLen := binary.BigEndian.Uint16(preamble[32:34])
+				if padLen > 0 {
+					if _, err := io.CopyN(io.Discard, conn, int64(padLen)); err != nil {
+						return
+					}
+				}
+				sess := session.NewServerSession(conn, func(stream *session.Stream) {
+					if _, err := metadata.SocksaddrSerializer.ReadAddrPort(stream); err != nil {
+						_ = stream.Close()
+						return
+					}
+					echoConn(stream)
+				}, &padFactory)
+				sess.Run()
+			}(c)
+		}
+	}()
+
+	for _, tc := range []struct {
+		name     string
+		honorCtx bool
+	}{
+		{name: "late_socket_after_reset", honorCtx: false},
+		{name: "cancels_inflight_dial", honorCtx: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dialer := &gatedFirstDialer{
+				countingDialer: *newCountingDialer(),
+				dialStarted:    make(chan struct{}),
+				release:        make(chan struct{}),
+				honorCtx:       tc.honorCtx,
+			}
+			proxy, err := outbound.NewAnyTLS(outbound.AnyTLSOption{
+				DialerForAPI:   dialer,
+				Name:           "anytls-inflight-" + tc.name,
+				Server:         "127.0.0.1",
+				Port:           ln.Addr().(*net.TCPAddr).Port,
+				Password:       "anytls-pass",
+				SkipCertVerify: true,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = proxy.Close() })
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			type dialResult struct {
+				conn C.Conn
+				err  error
+			}
+			firstDone := make(chan dialResult, 1)
+			go func() {
+				conn, err := proxy.DialContext(ctx, testTargetMeta())
+				firstDone <- dialResult{conn: conn, err: err}
+			}()
+
+			select {
+			case <-dialer.dialStarted:
+			case <-ctx.Done():
+				t.Fatal("first dial did not start")
+			}
+
+			proxy.ResetConnection()
+			if !tc.honorCtx {
+				close(dialer.release)
+			}
+
+			select {
+			case res := <-firstDone:
+				if res.err == nil {
+					_ = res.conn.Close()
+					t.Fatal("pre-reset dial succeeded after ResetConnection")
+				}
+			case <-ctx.Done():
+				if tc.honorCtx {
+					close(dialer.release)
+				}
+				t.Fatal("pre-reset dial did not return after ResetConnection")
+			}
+
+			if !tc.honorCtx {
+				select {
+				case <-dialer.firstClosed:
+				case <-ctx.Done():
+					t.Fatal("late pre-reset socket was not closed")
+				}
+			}
+
+			fresh, err := proxy.DialContext(ctx, testTargetMeta())
+			if err != nil {
+				t.Fatalf("DialContext after reset: %v", err)
+			}
+			defer fresh.Close()
+			assertEcho(t, ctx, fresh, "anytls-fresh")
+			if got := dialer.tcpDials.Load(); got < 2 {
+				t.Fatalf("AnyTLS TCP dials after reset = %d, want >= 2", got)
+			}
+		})
+	}
+}
+
 func TestTrustTunnelResetConnectionAndReconnect(t *testing.T) {
 	bundle := newTestCertBundle(t)
 
