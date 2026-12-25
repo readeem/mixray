@@ -111,8 +111,8 @@ github.com/klauspost/cpuid/v2 v2.4.2 h1:xRw7IZEsAgVCp6trS/DgWbTAqpixhmywgVgBjYGg
 github.com/klauspost/cpuid/v2 v2.4.2/go.mod h1:19jmZ9mjzoF//ddRSUsv0zfBTJWh3QJh9FNxZTMrGxU=
 github.com/klauspost/reedsolomon v1.15.0 h1:kJvg+27CJqU7pWsc2B7rJEhZ1tYN6Xs2t5otpjs6U4M=
 github.com/klauspost/reedsolomon v1.15.0/go.mod h1:pENkl7cuHJb+8fV0mTK3D+/9xoqXVy7cK6YdUx625Gw=
-github.com/koron/go-ssdp v0.0.4 h1:1IDwrghSKYM7yLf7XCzbByg2sJ/JcNOZRXS2jczTwz0=
-github.com/koron/go-ssdp v0.0.4/go.mod h1:oDXq+E5IL5q0U8uSBcoAXzTzInwy5lEgC91HoKtbmZk=
+github.com/koron/go-ssdp v0.9.2 h1:s7YOSyV2Sch54U4+JGtiT+qgyUUKqbHbelgAV5PBCu0=
+github.com/koron/go-ssdp v0.9.2/go.mod h1:AfRmwB0yUX/pCcB5dI7Z3947zo+sC3lXmqQOW8VO/TA=
 github.com/kr/pretty v0.3.1 h1:flRD4NNwYAUpkphVc1HcthR4KEIFJ65n8Mw5qdRn3LE=
 github.com/kr/pretty v0.3.1/go.mod h1:hoEshYVHaxMs3cyo3Yncou5ZscifuDolrwPKZanG3xk=
 github.com/kr/text v0.2.0 h1:5Nx0Ya0ZqY2ygV366QzturHI13Jq95ApcVaJBhpS+AY=
