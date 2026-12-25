@@ -78,6 +78,7 @@ type tunSchema struct {
 	IPRoute2TableIndex                    *int            `yaml:"iproute2-table-index" json:"iproute2-table-index,omitempty"`
 	IPRoute2RuleIndex                     *int            `yaml:"iproute2-rule-index" json:"iproute2-rule-index,omitempty"`
 	AutoRedirect                          *bool           `yaml:"auto-redirect" json:"auto-redirect,omitempty"`
+	AutoRedirectOutputOnly                *bool           `yaml:"auto-redirect-output-only" json:"auto-redirect-output-only,omitempty"`
 	AutoRedirectInputMark                 *uint32         `yaml:"auto-redirect-input-mark" json:"auto-redirect-input-mark,omitempty"`
 	AutoRedirectOutputMark                *uint32         `yaml:"auto-redirect-output-mark" json:"auto-redirect-output-mark,omitempty"`
 	AutoRedirectIPRoute2FallbackRuleIndex *int            `yaml:"auto-redirect-iproute2-fallback-rule-index" json:"auto-redirect-iproute2-fallback-rule-index,omitempty"`
@@ -189,6 +190,9 @@ func pointerOrDefaultTun(p *tunSchema, def LC.Tun) LC.Tun {
 		}
 		if p.AutoRedirect != nil {
 			def.AutoRedirect = *p.AutoRedirect
+		}
+		if p.AutoRedirectOutputOnly != nil {
+			def.AutoRedirectOutputOnly = *p.AutoRedirectOutputOnly
 		}
 		if p.AutoRedirectInputMark != nil {
 			def.AutoRedirectInputMark = *p.AutoRedirectInputMark
