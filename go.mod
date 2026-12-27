@@ -70,6 +70,7 @@ require (
 	github.com/pelletier/go-toml v1.9.5
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/pion/stun/v3 v3.1.7
+	github.com/pion/stun/v4 v4.0.1
 	github.com/pires/go-proxyproto v0.15.0
 	github.com/rasky/go-lzo v0.0.0-20261012164727-ad21c35a1111
 	github.com/refraction-networking/utls v1.8.3-0.20261118233537-360383f893fb
@@ -149,7 +150,7 @@ require (
 	github.com/molecule-man/go-brrr v1.2.0 // indirect
 	github.com/oasisprotocol/deoxysii v0.0.0-20220228165953-2091330c22b7 // indirect
 	github.com/pierrec/lz4/v4 v4.1.35 // indirect
-	github.com/pion/dtls/v3 v3.1.5 // indirect
+	github.com/pion/dtls/v3 v3.1.9 // indirect
 	github.com/pion/dtls/v4 v4.0.4 // indirect
 	github.com/pion/logging v0.2.4 // indirect
 	github.com/pion/transport/v4 v4.1.0 // indirect
