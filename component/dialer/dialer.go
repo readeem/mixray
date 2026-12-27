@@ -115,6 +115,9 @@ func listenConfig(network, address string, rAddrPort netip.AddrPort, opt option)
 			// avoid "The requested address is not valid in its context."
 			opt.interfaceName = ""
 		}
+		if opt.interfaceName == InvalidInterfaceName {
+			return nil, "", ErrNoDefaultInterface
+		}
 		if opt.interfaceName != "" {
 			bind := bindIfaceToListenConfig
 			if opt.fallbackBind {
@@ -168,6 +171,9 @@ func dialContext(ctx context.Context, network string, destination netip.Addr, po
 				opt.interfaceName = finder.FindInterfaceName(destination)
 			}
 		}
+		if opt.interfaceName == InvalidInterfaceName {
+			return nil, ErrNoDefaultInterface
+		}
 		if opt.interfaceName != "" {
 			bind := bindIfaceToDialer
 			if opt.fallbackBind {
@@ -202,6 +208,9 @@ func ICMPControl(destination netip.Addr) func(network, address string, conn sysc
 			if finder := DefaultInterfaceFinder.Load(); finder != nil {
 				interfaceName = finder.FindInterfaceName(destination)
 			}
+		}
+		if interfaceName == InvalidInterfaceName {
+			return ErrNoDefaultInterface
 		}
 		if interfaceName != "" {
 			if err := bindIfaceToDialer(interfaceName, dialer, network, destination); err != nil {

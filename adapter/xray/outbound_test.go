@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/readeem/mixray/adapter"
 	"github.com/readeem/mixray/adapter/outbound"
 	"github.com/readeem/mixray/adapter/xray"
+	"github.com/readeem/mixray/component/dialer"
 	C "github.com/readeem/mixray/constant"
 	xcore "github.com/readeem/mixray/internal/xray-core/core"
 	"github.com/readeem/mixray/internal/xray-core/infra/conf"
@@ -1050,4 +1052,64 @@ type failingPacketNetwork struct {
 
 func (n failingPacketNetwork) ListenPacket(context.Context, string, xray.SocketOptions) (net.PacketConn, *net.UDPAddr, error) {
 	return nil, nil, n.err
+}
+
+type invalidInterfaceFinder struct{}
+
+func (invalidInterfaceFinder) FindInterfaceName(netip.Addr) string {
+	return dialer.InvalidInterfaceName
+}
+
+func TestNoDefaultInterfaceIsPreservedAcrossDialerAndXrayOutbounds(t *testing.T) {
+	previous := dialer.DefaultInterfaceFinder.Swap(invalidInterfaceFinder{})
+	t.Cleanup(func() { dialer.DefaultInterfaceFinder.Store(previous) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// Loopback packet listeners stay exempt from default-interface binding.
+	pc, err := dialer.ListenPacket(ctx, "udp4", "127.0.0.1:0", netip.MustParseAddrPort("127.0.0.1:53"))
+	if err != nil {
+		t.Fatalf("loopback ListenPacket failed without default interface: %v", err)
+	}
+	pc.Close()
+
+	// Public destinations fail fast with ErrNoDefaultInterface.
+	if _, err := dialer.DialContext(ctx, "tcp4", "192.0.2.1:443"); !errors.Is(err, dialer.ErrNoDefaultInterface) {
+		t.Fatalf("dialer.DialContext = %v, want ErrNoDefaultInterface", err)
+	}
+	if _, err := dialer.ListenPacket(ctx, "udp4", "", netip.MustParseAddrPort("192.0.2.1:443")); !errors.Is(err, dialer.ErrNoDefaultInterface) {
+		t.Fatalf("dialer.ListenPacket = %v, want ErrNoDefaultInterface", err)
+	}
+
+	engine, err := xray.New([]xray.ProxySpec{
+		{Name: "vless", Type: "vless", Options: map[string]any{
+			"server": "192.0.2.1", "port": 443, "uuid": "92d696db-0166-464e-91bb-b65f72b3d665",
+			"network": "tcp", "tls": true, "servername": "example.com",
+		}},
+		{Name: "h2", Type: "hysteria2", Options: map[string]any{
+			"server": "192.0.2.1", "port": 443, "password": "test", "sni": "example.com",
+		}},
+	}, xray.MihomoNetwork{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+
+	for _, name := range []string{"vless", "h2"} {
+		t.Run(name, func(t *testing.T) {
+			out := engine.Get(name)
+			if out == nil {
+				t.Fatalf("missing Xray outbound %q", name)
+			}
+			_, err := out.DialContext(ctx, "192.0.2.2", 443)
+			if !errors.Is(err, dialer.ErrNoDefaultInterface) {
+				t.Fatalf("%s DialContext = %v, want ErrNoDefaultInterface", name, err)
+			}
+			var opErr *net.OpError
+			if errors.As(err, &opErr) {
+				t.Fatalf("%s DialContext wrapped ErrNoDefaultInterface in *net.OpError: %v", name, err)
+			}
+		})
+	}
 }

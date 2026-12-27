@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/readeem/mixray/component/dialer"
 	"github.com/readeem/mixray/internal/xray-core/common"
 	"github.com/readeem/mixray/internal/xray-core/common/buf"
 	xnet "github.com/readeem/mixray/internal/xray-core/common/net"
@@ -247,6 +248,9 @@ func (o *Outbound) dialContext(ctx context.Context, host string, port uint16, di
 	}
 	client.Close()
 	cancel()
+	if d.noInterface.Load() && !d.opened.Load() {
+		return nil, fmt.Errorf("%w: %w", errUnreachable, dialer.ErrNoDefaultInterface)
+	}
 	if cause := d.failure.Load(); cause != nil {
 		return nil, *cause
 	}
@@ -273,13 +277,14 @@ func (c *sessionConn) Close() error {
 
 type tcpAttempt struct {
 	internet.Dialer
-	ready    chan struct{}
-	once     sync.Once
-	deadline time.Time
-	opened   atomic.Bool
-	failed   atomic.Bool
-	diagnose bool
-	failure  atomic.Pointer[error]
+	ready       chan struct{}
+	once        sync.Once
+	deadline    time.Time
+	opened      atomic.Bool
+	failed      atomic.Bool
+	noInterface atomic.Bool
+	diagnose    bool
+	failure     atomic.Pointer[error]
 }
 
 func (d *tcpAttempt) connected() { d.once.Do(func() { close(d.ready) }) }
@@ -322,6 +327,8 @@ func (d *systemDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Des
 		if attempt != nil {
 			if err == nil {
 				attempt.opened.Store(true)
+			} else if errors.Is(err, dialer.ErrNoDefaultInterface) {
+				attempt.noInterface.Store(true)
 			} else if isRecoverableDialError(err) {
 				attempt.failed.Store(true)
 			}
@@ -338,6 +345,8 @@ func (d *systemDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Des
 	if attempt != nil {
 		if err == nil {
 			attempt.opened.Store(true)
+		} else if errors.Is(err, dialer.ErrNoDefaultInterface) {
+			attempt.noInterface.Store(true)
 		} else if isRecoverableDialError(err) {
 			attempt.failed.Store(true)
 		}
@@ -349,6 +358,9 @@ func (d *systemDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Des
 }
 
 func isRecoverableDialError(err error) bool {
+	if errors.Is(err, dialer.ErrNoDefaultInterface) {
+		return false
+	}
 	for nested := err; nested != nil; nested = errors.Unwrap(nested) {
 		if joined, ok := nested.(interface{ Unwrap() []error }); ok {
 			for _, cause := range joined.Unwrap() {
