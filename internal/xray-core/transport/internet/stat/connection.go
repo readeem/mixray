@@ -3,7 +3,7 @@ package stat
 import (
 	"net"
 
-	"github.com/readeem/mixray/internal/xray-core/features/stats"
+	"github.com/readeem/mixray/internal/xray-core/app/stats"
 )
 
 type Connection interface {

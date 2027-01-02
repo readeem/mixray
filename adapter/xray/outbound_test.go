@@ -27,7 +27,6 @@ import (
 	C "github.com/readeem/mixray/constant"
 	xcore "github.com/readeem/mixray/internal/xray-core/core"
 	"github.com/readeem/mixray/internal/xray-core/infra/conf"
-	_ "github.com/readeem/mixray/internal/xray-core/proxy/freedom"
 	"github.com/readeem/mixray/tunnel"
 )
 

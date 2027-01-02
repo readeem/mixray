@@ -4,12 +4,12 @@ import (
 	"time"
 
 	"github.com/readeem/mixray/internal/xray-core/app/dns"
+	"github.com/readeem/mixray/internal/xray-core/app/routing"
 	"github.com/readeem/mixray/internal/xray-core/common"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
 	"github.com/readeem/mixray/internal/xray-core/common/geodata"
 	"github.com/readeem/mixray/internal/xray-core/common/log"
 	xlua "github.com/readeem/mixray/internal/xray-core/common/lua"
-	"github.com/readeem/mixray/internal/xray-core/features/routing"
 	lua "github.com/yuin/gopher-lua"
 )
 

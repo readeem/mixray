@@ -7,14 +7,12 @@ import (
 	"strings"
 	"time"
 
+	dns_feature "github.com/readeem/mixray/internal/xray-core/app/dns/types"
 	"github.com/readeem/mixray/internal/xray-core/common"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
 	"github.com/readeem/mixray/internal/xray-core/common/log"
 	"github.com/readeem/mixray/internal/xray-core/common/net"
 	"github.com/readeem/mixray/internal/xray-core/common/session"
-	"github.com/readeem/mixray/internal/xray-core/core"
-	dns_feature "github.com/readeem/mixray/internal/xray-core/features/dns"
-
 	"golang.org/x/net/dns/dnsmessage"
 )
 
@@ -256,9 +254,12 @@ L:
 	return ipRecord, nil
 }
 
-// toDnsContext create a new background context with parent inbound, session and dns log
+// Shared DNS links outlive individual queries but retain their routing metadata.
 func toDnsContext(ctx context.Context, addr string) context.Context {
-	dnsCtx := core.ToBackgroundDetachedContext(ctx)
+	dnsCtx := context.Background()
+	if server, ok := ctx.Value(dnsKey{}).(*DNS); ok {
+		dnsCtx = server.ctx
+	}
 	if inbound := session.InboundFromContext(ctx); inbound != nil {
 		dnsCtx = session.ContextWithInbound(dnsCtx, inbound)
 	}

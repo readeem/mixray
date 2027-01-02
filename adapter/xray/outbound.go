@@ -15,34 +15,16 @@ import (
 	"time"
 
 	"github.com/readeem/mixray/component/dialer"
+	proxyman "github.com/readeem/mixray/internal/xray-core/app/proxyman/outbound"
 	"github.com/readeem/mixray/internal/xray-core/common"
 	"github.com/readeem/mixray/internal/xray-core/common/buf"
 	xnet "github.com/readeem/mixray/internal/xray-core/common/net"
 	"github.com/readeem/mixray/internal/xray-core/common/session"
 	xcore "github.com/readeem/mixray/internal/xray-core/core"
-	"github.com/readeem/mixray/internal/xray-core/features/outbound"
 	"github.com/readeem/mixray/internal/xray-core/infra/conf"
-	"github.com/readeem/mixray/internal/xray-core/transport"
 	"github.com/readeem/mixray/internal/xray-core/transport/internet"
 	"github.com/readeem/mixray/internal/xray-core/transport/internet/stat"
-
-	_ "github.com/readeem/mixray/internal/xray-core/app/dispatcher"
-	_ "github.com/readeem/mixray/internal/xray-core/app/log"
-	_ "github.com/readeem/mixray/internal/xray-core/app/proxyman/inbound"
-	proxyman "github.com/readeem/mixray/internal/xray-core/app/proxyman/outbound"
-	_ "github.com/readeem/mixray/internal/xray-core/proxy/hysteria"
-	_ "github.com/readeem/mixray/internal/xray-core/proxy/shadowsocks"
-	_ "github.com/readeem/mixray/internal/xray-core/proxy/trojan"
-	_ "github.com/readeem/mixray/internal/xray-core/proxy/vless/outbound"
-	_ "github.com/readeem/mixray/internal/xray-core/proxy/vmess/outbound"
-	_ "github.com/readeem/mixray/internal/xray-core/transport/internet/grpc"
-	_ "github.com/readeem/mixray/internal/xray-core/transport/internet/hysteria"
-	_ "github.com/readeem/mixray/internal/xray-core/transport/internet/reality"
-	_ "github.com/readeem/mixray/internal/xray-core/transport/internet/splithttp"
-	_ "github.com/readeem/mixray/internal/xray-core/transport/internet/tcp"
 	"github.com/readeem/mixray/internal/xray-core/transport/internet/tls"
-	_ "github.com/readeem/mixray/internal/xray-core/transport/internet/udp"
-	_ "github.com/readeem/mixray/internal/xray-core/transport/internet/websocket"
 )
 
 type SocketOptions struct {
@@ -87,13 +69,8 @@ var (
 	errUnreachable = errors.New("could not connect through the Xray outbound")
 )
 
-type ownerContextConfig struct{}
-
 func init() {
 	internet.UseAlternativeSystemDialer(&systemDialer{})
-	common.Must(common.RegisterConfig(ownerContextConfig{}, func(ctx context.Context, _ any) (any, error) {
-		return ctx, nil
-	}))
 }
 
 // New uses mixray's socket policy for every outbound, including connections
@@ -147,6 +124,14 @@ func New(configs []ProxySpec, network Network, roots *x509.CertPool) (*Outbounds
 	instanceInitMu.Lock()
 	o.instance, err = xcore.NewWithContext(tls.WithRootCAs(ctx, roots), cfg)
 	if err == nil {
+		for tag := range supported {
+			if h, ok := o.instance.Outbound.GetHandler(tag).(*proxyman.Handler); ok {
+				h.Transport = attemptDialer{Dialer: h.Transport}
+			}
+			if b, ok := o.instance.Outbound.GetHandler(tag + "-bootstrap").(*proxyman.Handler); ok {
+				b.Transport = attemptDialer{Dialer: b.Transport}
+			}
+		}
 		err = o.instance.Start()
 	}
 	instanceInitMu.Unlock()
@@ -155,15 +140,13 @@ func New(configs []ProxySpec, network Network, roots *x509.CertPool) (*Outbounds
 		// Xray config and start errors can contain credentials.
 		return nil, errors.New("could not start the Xray outbounds")
 	}
-	manager := o.instance.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	owner, err := xcore.CreateObject(o.instance, ownerContextConfig{})
-	if err != nil {
-		o.Close()
-		return nil, errors.New("could not bind Xray outbounds to their owner")
-	}
 	for tag, proxy := range supported {
-		bootstrap, _ := manager.GetHandler(tag + "-bootstrap").(*proxyman.Handler)
-		o.byName[proxy.Name] = &Outbound{ctx: owner.(context.Context), handler: manager.GetHandler(tag).(*proxyman.Handler), bootstrap: bootstrap}
+		bootstrap, _ := o.instance.Outbound.GetHandler(tag + "-bootstrap").(*proxyman.Handler)
+		o.byName[proxy.Name] = &Outbound{
+			ctx:       o.instance.Ctx,
+			handler:   o.instance.Outbound.GetHandler(tag).(*proxyman.Handler),
+			bootstrap: bootstrap,
+		}
 	}
 	return o, nil
 }
@@ -230,7 +213,7 @@ func (o *Outbound) dialContext(ctx context.Context, host string, port uint16, di
 	disarm := context.AfterFunc(run, func() { relay.Close() })
 	ready := make(chan struct{})
 	deadline, _ := ctx.Deadline()
-	d := &tcpAttempt{Dialer: handler, ready: ready, deadline: deadline, diagnose: diagnose}
+	d := &tcpAttempt{ready: ready, deadline: deadline, diagnose: diagnose}
 	run = context.WithValue(run, attemptKey{}, d)
 	done := make(chan struct{})
 	go func() {
@@ -240,12 +223,17 @@ func (o *Outbound) dialContext(ctx context.Context, host string, port uint16, di
 		defer relay.Close()
 		reader := &buf.TimeoutWrapperReader{Reader: buf.NewReader(relay)}
 		writer := relayWriter{buf.NewWriter(relay), relay}
-		handler.GetOutbound().Process(run, &transport.Link{Reader: reader, Writer: writer}, d)
+		handler.Proxy.Process(run, &buf.Link{Reader: reader, Writer: writer})
 	}()
 	select {
 	case <-ready:
 		return &sessionConn{streamPipe: client, cancel: cancel}, nil
 	case <-done:
+		select {
+		case <-ready:
+			return &sessionConn{streamPipe: client, cancel: cancel}, nil
+		default:
+		}
 	case <-ctx.Done():
 	case <-o.ctx.Done():
 	}
@@ -278,8 +266,27 @@ func (c *sessionConn) Close() error {
 	return c.streamPipe.Close()
 }
 
-type tcpAttempt struct {
+type attemptDialer struct {
 	internet.Dialer
+}
+
+func (d attemptDialer) Dial(ctx context.Context, dest xnet.Destination) (stat.Connection, error) {
+	conn, err := d.Dialer.Dial(ctx, dest)
+	if attempt, _ := ctx.Value(attemptKey{}).(*tcpAttempt); attempt != nil {
+		if err == nil {
+			attempt.connected()
+		} else if attempt.diagnose && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			attempt.failure.Store(&err)
+		}
+	}
+	return conn, err
+}
+
+func (d attemptDialer) Close() error {
+	return common.Close(d.Dialer)
+}
+
+type tcpAttempt struct {
 	ready       chan struct{}
 	once        sync.Once
 	deadline    time.Time
@@ -291,16 +298,6 @@ type tcpAttempt struct {
 }
 
 func (d *tcpAttempt) connected() { d.once.Do(func() { close(d.ready) }) }
-
-func (d *tcpAttempt) Dial(ctx context.Context, dest xnet.Destination) (stat.Connection, error) {
-	conn, err := d.Dialer.Dial(ctx, dest)
-	if err == nil {
-		d.connected()
-	} else if d.diagnose && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		d.failure.Store(&err)
-	}
-	return conn, err
-}
 
 type systemDialer struct{ internet.DefaultSystemDialer }
 

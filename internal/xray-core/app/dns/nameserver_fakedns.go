@@ -3,9 +3,9 @@ package dns
 import (
 	"context"
 
+	"github.com/readeem/mixray/internal/xray-core/app/dns/types"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
 	"github.com/readeem/mixray/internal/xray-core/common/net"
-	"github.com/readeem/mixray/internal/xray-core/features/dns"
 )
 
 type FakeDNSServer struct {

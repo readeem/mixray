@@ -8,14 +8,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	dns_feature "github.com/readeem/mixray/internal/xray-core/app/dns/types"
+	"github.com/readeem/mixray/internal/xray-core/app/routing"
 	"github.com/readeem/mixray/internal/xray-core/common/buf"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
 	"github.com/readeem/mixray/internal/xray-core/common/net"
 	"github.com/readeem/mixray/internal/xray-core/common/net/cnc"
 	"github.com/readeem/mixray/internal/xray-core/common/protocol/dns"
 	"github.com/readeem/mixray/internal/xray-core/common/session"
-	dns_feature "github.com/readeem/mixray/internal/xray-core/features/dns"
-	"github.com/readeem/mixray/internal/xray-core/features/routing"
 	"github.com/readeem/mixray/internal/xray-core/transport/internet"
 )
 
@@ -26,6 +26,11 @@ type TCPNameServer struct {
 	reqID           uint32
 	dial            func(context.Context) (net.Conn, error)
 	clientIP        net.IP
+}
+
+// Close implements common.Closable.
+func (s *TCPNameServer) Close() error {
+	return s.cacheController.Close()
 }
 
 // NewTCPNameServer creates DNS over TCP server object for remote resolving.

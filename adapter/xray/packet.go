@@ -12,8 +12,7 @@ import (
 	"github.com/readeem/mixray/common/net/deadline"
 	"github.com/readeem/mixray/internal/xray-core/common/buf"
 	xnet "github.com/readeem/mixray/internal/xray-core/common/net"
-	"github.com/readeem/mixray/internal/xray-core/transport"
-	"github.com/readeem/mixray/internal/xray-core/transport/pipe"
+	"github.com/readeem/mixray/internal/xray-core/common/pipe"
 )
 
 const packetQueueLimit = 256 * 1024
@@ -39,7 +38,7 @@ func (o *Outbound) ListenPacket(ctx context.Context, addr *net.UDPAddr) (net.Pac
 		defer stop()
 		defer writer.Interrupt()
 		defer p.closeDown()
-		handler.GetOutbound().Process(run, &transport.Link{Reader: up, Writer: packetWriter{p}}, handler)
+		handler.Proxy.Process(run, &buf.Link{Reader: up, Writer: packetWriter{p}})
 	}()
 	return p, nil
 }

@@ -3,9 +3,7 @@ package websocket
 import (
 	"net/http"
 
-	"github.com/readeem/mixray/internal/xray-core/common"
 	"github.com/readeem/mixray/internal/xray-core/common/utils"
-	"github.com/readeem/mixray/internal/xray-core/transport/internet"
 )
 
 func (c *Config) GetNormalizedPath() string {
@@ -26,10 +24,4 @@ func (c *Config) GetRequestHeader() http.Header {
 	}
 	utils.TryDefaultHeadersWith(header, "ws")
 	return header
-}
-
-func init() {
-	common.Must(internet.RegisterProtocolConfigCreator(protocolName, func() interface{} {
-		return new(Config)
-	}))
 }

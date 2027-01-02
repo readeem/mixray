@@ -4,11 +4,11 @@ import (
 	"context"
 	"time"
 
+	"github.com/readeem/mixray/internal/xray-core/app/dns/localdns"
+	"github.com/readeem/mixray/internal/xray-core/app/dns/types"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
 	"github.com/readeem/mixray/internal/xray-core/common/log"
 	"github.com/readeem/mixray/internal/xray-core/common/net"
-	"github.com/readeem/mixray/internal/xray-core/features/dns"
-	"github.com/readeem/mixray/internal/xray-core/features/dns/localdns"
 )
 
 // LocalNameServer is an wrapper over local DNS feature.
@@ -19,7 +19,7 @@ type LocalNameServer struct {
 // QueryIP implements Server.
 func (s *LocalNameServer) QueryIP(ctx context.Context, domain string, option dns.IPOption) (ips []net.IP, ttl uint32, err error) {
 	start := time.Now()
-	ips, ttl, err = s.client.LookupIP(domain, option)
+	ips, ttl, err = s.client.LookupIP(ctx, domain, option)
 
 	if len(ips) > 0 {
 		errors.LogInfo(ctx, "Localhost got answer: ", domain, " -> ", ips)

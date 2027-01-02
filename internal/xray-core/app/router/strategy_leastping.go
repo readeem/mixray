@@ -4,27 +4,16 @@ import (
 	"context"
 
 	"github.com/readeem/mixray/internal/xray-core/app/observatory"
-	"github.com/readeem/mixray/internal/xray-core/common"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
-	"github.com/readeem/mixray/internal/xray-core/core"
-	"github.com/readeem/mixray/internal/xray-core/features/extension"
 )
 
 type LeastPingStrategy struct {
 	ctx         context.Context
-	observatory extension.Observatory
+	observatory observatory.Observatory
 }
 
 func (l *LeastPingStrategy) GetPrincipleTarget(strings []string) []string {
 	return []string{l.PickOutbound(strings)}
-}
-
-func (l *LeastPingStrategy) InjectContext(ctx context.Context) {
-	l.ctx = ctx
-	common.Must(core.RequireFeatures(l.ctx, func(observatory extension.Observatory) error {
-		l.observatory = observatory
-		return nil
-	}))
 }
 
 func (l *LeastPingStrategy) PickOutbound(strings []string) string {

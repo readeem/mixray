@@ -5,10 +5,10 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/readeem/mixray/internal/xray-core/app/dns/types"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
 	"github.com/readeem/mixray/internal/xray-core/common/geodata"
 	"github.com/readeem/mixray/internal/xray-core/common/net"
-	"github.com/readeem/mixray/internal/xray-core/features/dns"
 )
 
 // StaticHosts represents static domain-ip mapping in DNS server.
