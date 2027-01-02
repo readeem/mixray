@@ -85,7 +85,8 @@ require (
 	github.com/yuin/gopher-lua v1.1.2
 	gitlab.com/go-extension/aes-ccm v0.0.0-20261218160733-728a9fc999c6
 	go.uber.org/automaxprocs v1.6.0
-	go.yaml.in/yaml/v3 v3.0.6
+	go.yaml.in/yaml/v3 v3.0.5
+	go.yaml.in/yaml/v4 v4.0.0
 	go4.org/netipx v0.0.0-20260823151212-3075585bcbeb
 	golang.org/x/crypto v0.61.0
 	golang.org/x/crypto/x509roots/fallback v0.0.0-20261222204925-9fdfd382df7f
