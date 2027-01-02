@@ -9,6 +9,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/readeem/mixray/internal/xray-core/app/policy"
+	proxyman "github.com/readeem/mixray/internal/xray-core/app/proxyman/outbound"
 	"github.com/readeem/mixray/internal/xray-core/common"
 	"github.com/readeem/mixray/internal/xray-core/common/buf"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
@@ -20,24 +22,26 @@ import (
 	"github.com/readeem/mixray/internal/xray-core/common/signal"
 	"github.com/readeem/mixray/internal/xray-core/common/task"
 	"github.com/readeem/mixray/internal/xray-core/common/xudp"
-	core "github.com/readeem/mixray/internal/xray-core/core"
-	"github.com/readeem/mixray/internal/xray-core/features/policy"
+	"github.com/readeem/mixray/internal/xray-core/core/runtime"
+	"github.com/readeem/mixray/internal/xray-core/proxy/vless/multiplex"
 	"github.com/readeem/mixray/internal/xray-core/proxy/vmess"
 	"github.com/readeem/mixray/internal/xray-core/proxy/vmess/encoding"
-	"github.com/readeem/mixray/internal/xray-core/transport"
-	"github.com/readeem/mixray/internal/xray-core/transport/internet"
 	"github.com/readeem/mixray/internal/xray-core/transport/internet/stat"
 )
 
 // Handler is an outbound connection handler for VMess protocol.
 type Handler struct {
+	parent        *proxyman.Handler
 	server        *protocol.ServerSpec
-	policyManager policy.Manager
-	cone          bool
+	policyManager *policy.Instance
+	multiplex     *multiplex.Client
+	stopMultiplex context.CancelFunc
 }
 
 // New creates a new VMess outbound handler.
 func New(ctx context.Context, config *Config) (*Handler, error) {
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
 	if config.Receiver == nil {
 		return nil, errors.New(`no vnext found`)
 	}
@@ -46,22 +50,49 @@ func New(ctx context.Context, config *Config) (*Handler, error) {
 		return nil, errors.New("failed to get server spec").Base(err)
 	}
 
-	v := core.MustFromContext(ctx)
 	handler := &Handler{
+		parent:        parent,
 		server:        server,
-		policyManager: v.GetFeature(policy.ManagerType()).(policy.Manager),
-		cone:          ctx.Value("cone").(bool),
+		policyManager: instance.Policy,
+	}
+	if config.Multiplex != nil {
+		poolCtx, stop := context.WithCancel(ctx)
+		handler.stopMultiplex = stop
+		handler.multiplex = multiplex.NewClient(poolCtx, config.Multiplex, "", func(ctx context.Context) (context.Context, *buf.Link, error) {
+			return handler.process(ctx, nil, protocol.RequestCommandMux)
+		})
 	}
 
 	return handler, nil
 }
 
+func (h *Handler) Close() error {
+	if h.stopMultiplex != nil {
+		h.stopMultiplex()
+	}
+	return nil
+}
+
 // Process implements proxy.Outbound.Process().
-func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer internet.Dialer) error {
+func (h *Handler) Process(ctx context.Context, link *buf.Link) error {
+	if handled, err := h.multiplex.Dispatch(ctx, link); handled {
+		return err
+	}
+	_, _, err := h.process(ctx, link, 0)
+	return err
+}
+
+func (h *Handler) process(ctx context.Context, link *buf.Link, command protocol.RequestCommand) (_ context.Context, _ *buf.Link, err error) {
+	native := command == protocol.RequestCommandMux
+	if native {
+		ob := &session.Outbound{Target: h.server.Destination}
+		h.parent.SetOutboundGateway(ctx, ob)
+		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
+	}
 	outbounds := session.OutboundsFromContext(ctx)
 	ob := outbounds[len(outbounds)-1]
 	if !ob.Target.IsValid() {
-		return errors.New("target not specified")
+		return nil, nil, errors.New("target not specified")
 	}
 	ob.Name = "vmess"
 	ob.CanSpliceCopy = 3
@@ -69,39 +100,40 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	rec := h.server
 	var conn stat.Connection
 
-	err := retry.ExponentialBackoff(5, 200).On(func() error {
-		rawConn, err := dialer.Dial(ctx, rec.Destination)
+	err = retry.ExponentialBackoff(5, 200).On(func() error {
+		rawConn, err := h.parent.Transport.Dial(ctx, rec.Destination)
 		if err != nil {
 			return err
 		}
-		conn = rawConn
+		conn = h.parent.WrapStatConn(rawConn)
 
 		return nil
 	})
 	if err != nil {
-		return errors.New("failed to find an available destination").Base(err)
+		return nil, nil, errors.New("failed to find an available destination").Base(err)
 	}
-	defer conn.Close()
+	if !native {
+		defer conn.Close()
+		defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
+	}
 
 	target := ob.Target
 	errors.LogInfo(ctx, "tunneling request to ", target, " via ", rec.Destination.NetAddr())
 
-	command := protocol.RequestCommandTCP
-	if target.Network == net.Network_UDP {
-		command = protocol.RequestCommandUDP
-	}
-	if target.Address.Family().IsDomain() && target.Address.Domain() == "v1.mux.cool" {
-		command = protocol.RequestCommandMux
-	}
-
-	user := rec.User
+	singleXUDP := target.Network == net.Network_UDP && target.Port != 53 && target.Port != 443
 	request := &protocol.RequestHeader{
 		Version: encoding.Version,
-		User:    user,
-		Command: command,
+		User:    rec.User,
+		Command: protocol.RequestCommandTCP,
 		Address: target.Address,
 		Port:    target.Port,
 		Option:  protocol.RequestOptionChunkStream,
+	}
+	switch {
+	case native || singleXUDP:
+		request.Command = protocol.RequestCommandMux
+	case target.Network == net.Network_UDP:
+		request.Command = protocol.RequestCommandUDP
 	}
 
 	account := request.User.Account.(*vmess.MemoryAccount)
@@ -110,7 +142,6 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	if request.Security == protocol.SecurityType_AES128_GCM || request.Security == protocol.SecurityType_CHACHA20_POLY1305 {
 		request.Option.Set(protocol.RequestOptionChunkMasking)
 	}
-
 	if shouldEnablePadding(request.Security) && request.Option.Has(protocol.RequestOptionChunkMasking) {
 		request.Option.Set(protocol.RequestOptionGlobalPadding)
 	}
@@ -119,54 +150,57 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 		request.Option.Set(protocol.RequestOptionAuthenticatedLength)
 	}
 
-	input := link.Reader
-	output := link.Writer
-
 	hashkdf := hmac.New(sha256.New, []byte("VMessBF"))
 	hashkdf.Write(account.ID.Bytes())
 
 	behaviorSeed := crc64.Checksum(hashkdf.Sum(nil), crc64.MakeTable(crc64.ISO))
 
-	var newCtx context.Context
-	var newCancel context.CancelFunc
-	if session.TimeoutOnlyFromContext(ctx) {
-		newCtx, newCancel = context.WithCancel(context.Background())
+	clientSession := encoding.NewClientSession(ctx, int64(behaviorSeed))
+	sessionPolicy := h.policyManager.ForLevel(request.User.Level)
+	ctx, cancel := context.WithCancel(ctx)
+	timer := signal.CancelAfterInactivity(ctx, cancel, sessionPolicy.Timeouts.ConnectionIdle)
+	if native {
+		context.AfterFunc(ctx, func() { common.Interrupt(stat.TryUnwrapStatsConn(conn)) })
+	}
+	defer func() {
+		if err != nil {
+			timer.SetTimeout(0)
+		}
+	}()
+
+	writer := buf.NewBufferedWriter(buf.NewWriter(conn))
+	if err := clientSession.EncodeRequestHeader(request, writer); err != nil {
+		return nil, nil, errors.New("failed to encode request").Base(err)
 	}
 
-	session := encoding.NewClientSession(ctx, int64(behaviorSeed))
-	sessionPolicy := h.policyManager.ForLevel(request.User.Level)
-
-	ctx, cancel := context.WithCancel(ctx)
-	timer := signal.CancelAfterInactivity(ctx, func() {
-		cancel()
-		if newCancel != nil {
-			newCancel()
+	bodyWriter, err := clientSession.EncodeRequestBody(request, writer)
+	if err != nil {
+		return nil, nil, errors.New("failed to start encoding").Base(err)
+	}
+	openResponse := func() (buf.Reader, error) {
+		reader := &buf.BufferedReader{Reader: buf.NewReader(conn)}
+		if _, err := clientSession.DecodeResponseHeader(reader); err != nil {
+			return nil, errors.New("failed to read header").Base(err)
 		}
-	}, sessionPolicy.Timeouts.ConnectionIdle)
+		return clientSession.DecodeResponseBody(request, reader)
+	}
 
-	if request.Command == protocol.RequestCommandUDP && h.cone && request.Port != 53 && request.Port != 443 {
-		request.Command = protocol.RequestCommandMux
-		request.Address = net.DomainAddress("v1.mux.cool")
-		request.Port = net.Port(666)
+	if native {
+		if err := writer.SetBuffered(false); err != nil {
+			return nil, nil, err
+		}
+		physical, err := multiplex.OpenLink(ctx, cancel, bodyWriter, timer, openResponse)
+		return ctx, physical, err
 	}
 
 	requestDone := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.DownlinkOnly)
 
-		writer := buf.NewBufferedWriter(buf.NewWriter(conn))
-		if err := session.EncodeRequestHeader(request, writer); err != nil {
-			return errors.New("failed to encode request").Base(err)
+		stream := bodyWriter
+		if singleXUDP {
+			stream = xudp.NewPacketWriter(bodyWriter, target, xudp.GetGlobalID(ctx))
 		}
-
-		bodyWriter, err := session.EncodeRequestBody(request, writer)
-		if err != nil {
-			return errors.New("failed to start encoding").Base(err)
-		}
-		bodyWriter2 := bodyWriter
-		if request.Command == protocol.RequestCommandMux && request.Port == 666 {
-			bodyWriter = xudp.NewPacketWriter(bodyWriter, target, xudp.GetGlobalID(ctx))
-		}
-		if err := buf.CopyOnceTimeout(input, bodyWriter, time.Millisecond*100); err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout && err != io.EOF {
+		if err := buf.CopyOnceTimeout(link.Reader, stream, time.Millisecond*100); err != nil && err != buf.ErrNotTimeoutReader && err != buf.ErrReadTimeout && err != io.EOF {
 			return errors.New("failed to write first payload").Base(err)
 		}
 
@@ -174,16 +208,14 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 			return err
 		}
 
-		if err := buf.Copy(input, bodyWriter, buf.UpdateActivity(timer)); err != nil {
+		if err := buf.Copy(link.Reader, stream, buf.UpdateActivity(timer)); err != nil {
 			return err
 		}
-
-		if request.Option.Has(protocol.RequestOptionChunkStream) && !account.NoTerminationSignal {
-			if err := bodyWriter2.WriteMultiBuffer(buf.MultiBuffer{}); err != nil {
+		if !account.NoTerminationSignal {
+			if err := bodyWriter.WriteMultiBuffer(buf.MultiBuffer{}); err != nil {
 				return err
 			}
 		}
-
 		if target.Network == net.Network_TCP {
 			return stat.CloseWrite(conn)
 		}
@@ -193,34 +225,23 @@ func (h *Handler) Process(ctx context.Context, link *transport.Link, dialer inte
 	responseDone := func() error {
 		defer timer.SetTimeout(sessionPolicy.Timeouts.UplinkOnly)
 
-		reader := &buf.BufferedReader{Reader: buf.NewReader(conn)}
-		header, err := session.DecodeResponseHeader(reader)
+		bodyReader, err := openResponse()
 		if err != nil {
-			return errors.New("failed to read header").Base(err)
+			return err
 		}
-		h.handleCommand(rec.Destination, header.Command)
-
-		bodyReader, err := session.DecodeResponseBody(request, reader)
-		if err != nil {
-			return errors.New("failed to start encoding response").Base(err)
-		}
-		if request.Command == protocol.RequestCommandMux && request.Port == 666 {
+		if singleXUDP {
 			bodyReader = xudp.NewPacketReader(&buf.BufferedReader{Reader: bodyReader})
 		}
 
-		return buf.Copy(bodyReader, output, buf.UpdateActivity(timer))
+		return buf.Copy(bodyReader, link.Writer, buf.UpdateActivity(timer))
 	}
 
-	if newCtx != nil {
-		ctx = newCtx
-	}
-
-	responseDonePost := task.OnSuccess(responseDone, task.Close(output))
+	responseDonePost := task.OnSuccess(responseDone, task.Close(link.Writer))
 	if err := task.Run(ctx, requestDone, responseDonePost); err != nil {
-		return errors.New("connection ends").Base(err)
+		return nil, nil, errors.New("connection ends").Base(err)
 	}
 
-	return nil
+	return nil, nil, nil
 }
 
 var enablePadding atomic.Bool
@@ -237,9 +258,5 @@ func reloadEnvSettings() error {
 }
 
 func init() {
-	common.Must(common.RegisterConfig((*Config)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return New(ctx, config.(*Config))
-	}))
-
 	platform.RegisterEnvReload(reloadEnvSettings)
 }

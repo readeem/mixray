@@ -7,16 +7,13 @@ import (
 	"net/netip"
 
 	appdns "github.com/readeem/mixray/internal/xray-core/app/dns"
+	"github.com/readeem/mixray/internal/xray-core/app/dns/localdns"
+	routingsession "github.com/readeem/mixray/internal/xray-core/app/router/session"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
 	xnet "github.com/readeem/mixray/internal/xray-core/common/net"
 	"github.com/readeem/mixray/internal/xray-core/common/serial"
 	"github.com/readeem/mixray/internal/xray-core/common/session"
-	"github.com/readeem/mixray/internal/xray-core/core"
-	feature_dns "github.com/readeem/mixray/internal/xray-core/features/dns"
-	"github.com/readeem/mixray/internal/xray-core/features/dns/localdns"
-	"github.com/readeem/mixray/internal/xray-core/features/outbound"
-	"github.com/readeem/mixray/internal/xray-core/features/routing"
-	routingsession "github.com/readeem/mixray/internal/xray-core/features/routing/session"
+	"github.com/readeem/mixray/internal/xray-core/core/runtime"
 	"github.com/readeem/mixray/internal/xray-core/proxy/dns"
 )
 
@@ -41,7 +38,7 @@ var verifyDNSRouting = func(ctx context.Context, inboundTag, source, address str
 		return errors.New("invalid source address ", source).Base(err)
 	}
 
-	instance := core.MustFromContext(ctx)
+	instance := runtime.FromContext(ctx)
 
 	// Any resolution path that could still reach the system resolver has to be
 	// refused, because pointing the system resolver at the TUN would close a
@@ -50,7 +47,7 @@ var verifyDNSRouting = func(ctx context.Context, inboundTag, source, address str
 	// to one; and a name server pointed at "localhost" is one even when
 	// independent upstreams are configured alongside it, because name servers
 	// are selected per domain.
-	switch dnsFeature := instance.GetFeature(feature_dns.ClientType()).(type) {
+	switch dnsFeature := instance.DNS.(type) {
 	case *localdns.Client:
 		return errors.New("DNS feature is the system resolver, takeover would loop")
 	case *appdns.DNS:
@@ -59,8 +56,8 @@ var verifyDNSRouting = func(ctx context.Context, inboundTag, source, address str
 		}
 	}
 
-	router, ok := instance.GetFeature(routing.RouterType()).(routing.Router)
-	if !ok {
+	router := instance.Router
+	if router == nil {
 		return errors.New("router feature unavailable")
 	}
 
@@ -80,8 +77,8 @@ var verifyDNSRouting = func(ctx context.Context, inboundTag, source, address str
 		return errors.New("no route for ", address, ":53").Base(err)
 	}
 
-	manager, ok := instance.GetFeature(outbound.ManagerType()).(outbound.Manager)
-	if !ok {
+	manager := instance.Outbound
+	if manager == nil {
 		return errors.New("outbound manager unavailable")
 	}
 

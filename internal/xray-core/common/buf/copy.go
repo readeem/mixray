@@ -4,9 +4,9 @@ import (
 	"io"
 	"time"
 
+	"github.com/readeem/mixray/internal/xray-core/app/stats"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
 	"github.com/readeem/mixray/internal/xray-core/common/signal"
-	"github.com/readeem/mixray/internal/xray-core/features/stats"
 )
 
 type dataHandler func(MultiBuffer)

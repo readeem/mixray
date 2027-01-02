@@ -1,14 +1,15 @@
 package dns
 
 import (
+	"context"
 	"time"
 
+	"github.com/readeem/mixray/internal/xray-core/app/dns/types"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
 	"github.com/readeem/mixray/internal/xray-core/common/geodata"
 	"github.com/readeem/mixray/internal/xray-core/common/log"
 	xlua "github.com/readeem/mixray/internal/xray-core/common/lua"
 	"github.com/readeem/mixray/internal/xray-core/common/net"
-	"github.com/readeem/mixray/internal/xray-core/features/dns"
 	lua "github.com/yuin/gopher-lua"
 )
 
@@ -57,8 +58,8 @@ func (e *scriptEngine) close() {
 	}
 }
 
-func (e *scriptEngine) query(domain string, option dns.IPOption) (ips []net.IP, ttl uint32, queryErr error) {
-	if err := e.pool.WithState(nil, 0, func(L *lua.LState) error {
+func (e *scriptEngine) query(ctx context.Context, domain string, option dns.IPOption) (ips []net.IP, ttl uint32, queryErr error) {
+	if err := e.pool.WithState(ctx, 0, func(L *lua.LState) error {
 		if err := callLuaQuery(L, domain, option); err != nil {
 			return err
 		}

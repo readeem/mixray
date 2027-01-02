@@ -4,19 +4,19 @@ import (
 	"context"
 	"time"
 
+	"github.com/readeem/mixray/internal/xray-core/app/policy"
+	proxyman "github.com/readeem/mixray/internal/xray-core/app/proxyman/inbound"
+	"github.com/readeem/mixray/internal/xray-core/app/routing"
 	"github.com/readeem/mixray/internal/xray-core/common"
 	"github.com/readeem/mixray/internal/xray-core/common/buf"
+	c "github.com/readeem/mixray/internal/xray-core/common/ctx"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
 	"github.com/readeem/mixray/internal/xray-core/common/log"
 	"github.com/readeem/mixray/internal/xray-core/common/net"
 	"github.com/readeem/mixray/internal/xray-core/common/protocol"
 	"github.com/readeem/mixray/internal/xray-core/common/session"
-	"github.com/readeem/mixray/internal/xray-core/core"
-	"github.com/readeem/mixray/internal/xray-core/features/policy"
-	"github.com/readeem/mixray/internal/xray-core/features/routing"
+	"github.com/readeem/mixray/internal/xray-core/core/runtime"
 	"github.com/readeem/mixray/internal/xray-core/proxy/hysteria/account"
-	"github.com/readeem/mixray/internal/xray-core/transport"
-	"github.com/readeem/mixray/internal/xray-core/transport/internet"
 	"github.com/readeem/mixray/internal/xray-core/transport/internet/hysteria"
 	"github.com/readeem/mixray/internal/xray-core/transport/internet/stat"
 )
@@ -24,19 +24,18 @@ import (
 type Server struct {
 	config        *ServerConfig
 	validator     *account.Validator
-	policyManager policy.Manager
+	policyManager *policy.Instance
 }
 
 func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
-	v := core.MustFromContext(ctx)
-	p := v.GetFeature(policy.ManagerType()).(policy.Manager)
-
-	streamSettings := session.StreamSettingsFromContext(ctx).(*internet.MemoryStreamConfig)
+	parent := proxyman.FromContext(ctx)
+	instance := runtime.MustFromContext(ctx)
+	streamSettings := parent.StreamSettings
 	if _, ok := streamSettings.ProtocolSettings.(*hysteria.Config); !ok {
 		return nil, errors.New("not hysteria transport")
 	}
 
-	validator := account.NewValidator()
+	validator := account.NewValidator(ctx)
 	for _, user := range config.Users {
 		u, err := user.ToMemoryUser()
 		if err != nil {
@@ -51,12 +50,12 @@ func NewServer(ctx context.Context, config *ServerConfig) (*Server, error) {
 	return &Server{
 		config:        config,
 		validator:     validator,
-		policyManager: p,
+		policyManager: instance.Policy,
 	}, nil
 }
 
-func (s *Server) HysteriaInboundValidator() *account.Validator {
-	return s.validator
+func (s *Server) ListenerContext(ctx context.Context) context.Context {
+	return hysteria.ContextWithValidator(ctx, s.validator)
 }
 
 func (s *Server) AddUser(ctx context.Context, user *protocol.MemoryUser) error {
@@ -91,12 +90,13 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 
 	iConn := stat.TryUnwrapStatsConn(conn)
 
-	if v, ok := iConn.(interface{ User() *protocol.MemoryUser }); ok {
-		user := v.User()
-		if user != nil {
-			inbound.User = user
-			inbound.VlessRoute = user.Account.(*account.MemoryAccount).VR
-		}
+	if user := hysteria.UserFromContext(ctx); user != nil {
+		inbound.User = user
+		a := user.Account.(*account.MemoryAccount)
+		inbound.VlessRoute = a.VR
+		var cancel context.CancelFunc
+		ctx, cancel = c.ContextWithParents(ctx, a.Ctx)
+		defer cancel()
 	}
 
 	if _, ok := iConn.(*hysteria.InterConn); ok {
@@ -122,7 +122,7 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 			addr:   addr.NetAddr(),
 		}
 
-		return dispatcher.DispatchLink(ctx, *addr, &transport.Link{
+		return dispatcher.DispatchLink(ctx, *addr, &buf.Link{
 			Reader: reader,
 			Writer: writer,
 		})
@@ -164,15 +164,9 @@ func (s *Server) Process(ctx context.Context, network net.Network, conn stat.Con
 			return err
 		}
 
-		return dispatcher.DispatchLink(ctx, dest, &transport.Link{
+		return dispatcher.DispatchLink(ctx, dest, &buf.Link{
 			Reader: buf.NewReader(conn),
 			Writer: bufferedWriter,
 		})
 	}
-}
-
-func init() {
-	common.Must(common.RegisterConfig((*ServerConfig)(nil), func(ctx context.Context, config interface{}) (interface{}, error) {
-		return NewServer(ctx, config.(*ServerConfig))
-	}))
 }

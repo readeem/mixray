@@ -2,12 +2,10 @@ package grpc
 
 import (
 	"context"
-	"io"
 	"reflect"
 	"sync"
 	"time"
 
-	"github.com/readeem/mixray/internal/xray-core/common"
 	c "github.com/readeem/mixray/internal/xray-core/common/ctx"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
 	"github.com/readeem/mixray/internal/xray-core/common/net"
@@ -25,34 +23,53 @@ import (
 	"google.golang.org/grpc/keepalive"
 )
 
-func Dial(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (stat.Connection, error) {
+type dialer struct {
+	ctx      context.Context
+	settings *internet.MemoryStreamConfig
+
+	mu      sync.Mutex
+	closed  bool
+	clients map[net.Destination]*grpc.ClientConn
+}
+
+func NewDialer(ctx context.Context, streamSettings *internet.MemoryStreamConfig) (internet.Dialer, error) {
+	return &dialer{
+		ctx:      ctx,
+		settings: streamSettings,
+		clients:  make(map[net.Destination]*grpc.ClientConn),
+	}, nil
+}
+
+func (d *dialer) Close() error {
+	d.mu.Lock()
+	d.closed = true
+	clients := d.clients
+	d.clients = nil
+	d.mu.Unlock()
+
+	var errs []error
+	for _, conn := range clients {
+		if err := conn.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Combine(errs...)
+}
+
+func (d *dialer) Dial(ctx context.Context, dest net.Destination) (stat.Connection, error) {
 	errors.LogInfo(ctx, "creating connection to ", dest)
 
-	conn, err := dialgRPC(ctx, dest, streamSettings)
+	conn, err := d.dialgRPC(ctx, dest)
 	if err != nil {
 		return nil, errors.New("failed to dial gRPC").Base(err)
 	}
 	return stat.Connection(conn), nil
 }
 
-func init() {
-	common.Must(internet.RegisterTransportDialer(protocolName, Dial))
-}
+func (d *dialer) dialgRPC(ctx context.Context, dest net.Destination) (net.Conn, error) {
+	grpcSettings := d.settings.ProtocolSettings.(*Config)
 
-type dialerConf struct {
-	net.Destination
-	*internet.MemoryStreamConfig
-}
-
-var (
-	globalDialerMap    map[dialerConf]*grpc.ClientConn
-	globalDialerAccess sync.Mutex
-)
-
-func dialgRPC(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (net.Conn, error) {
-	grpcSettings := streamSettings.ProtocolSettings.(*Config)
-
-	conn, err := getGrpcClient(ctx, dest, streamSettings)
+	conn, err := d.getGrpcClient(ctx, dest)
 	if err != nil {
 		return nil, errors.New("Cannot dial gRPC").Base(err)
 	}
@@ -87,25 +104,33 @@ func dialgRPC(ctx context.Context, dest net.Destination, streamSettings *interne
 	return encoding.NewHunkConn(grpcService, cancel, nil), nil
 }
 
-func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *internet.MemoryStreamConfig) (*grpc.ClientConn, error) {
-	globalDialerAccess.Lock()
-	defer globalDialerAccess.Unlock()
+func (d *dialer) getGrpcClient(ctx context.Context, dest net.Destination) (*grpc.ClientConn, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 
-	// Reject reuse as well as creation once the outbound starts closing.
-	// New-client registration below also covers Close racing this check.
-	if streamSettings.IsClosed() {
-		return nil, io.ErrClosedPipe
+	if err := d.ctx.Err(); err != nil {
+		return nil, err
+	}
+	if d.closed {
+		return nil, errors.New("gRPC dialer closed")
 	}
 
-	if globalDialerMap == nil {
-		globalDialerMap = make(map[dialerConf]*grpc.ClientConn)
-	}
+	streamSettings := d.settings
 	tlsConfig := tls.ConfigFromStreamSettings(streamSettings)
 	realityConfig := reality.ConfigFromStreamSettings(streamSettings)
 	grpcSettings := streamSettings.ProtocolSettings.(*Config)
 
-	if client, found := globalDialerMap[dialerConf{dest, streamSettings}]; found && client.GetState() != connectivity.Shutdown {
+	if client, found := d.clients[dest]; found && client.GetState() != connectivity.Shutdown {
 		return client, nil
+	}
+
+	// Reconnects need the dial metadata, not the first stream's context.
+	id := c.IDFromContext(ctx)
+	chain := session.OutboundsFromContext(ctx)
+	outbounds := make([]*session.Outbound, len(chain))
+	for i, ob := range chain {
+		snapshot := *ob
+		outbounds[i] = &snapshot
 	}
 
 	dialOptions := []grpc.DialOption{
@@ -138,24 +163,22 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 			}
 			address := net.ParseAddress(rawHost)
 
-			gctx = c.ContextWithID(gctx, c.IDFromContext(ctx))
-			gctx = session.ContextWithOutbounds(gctx, session.OutboundsFromContext(ctx))
-			gctx = session.ContextWithTimeoutOnly(gctx, true)
+			gctx = c.ContextWithID(gctx, id)
+			gctx = session.ContextWithOutbounds(gctx, outbounds)
 
-			var c net.Conn
-			if streamSettings.FinalMask != nil {
-				c, err = streamSettings.FinalMask.DialTCP(gctx, net.TCPDestination(address, port))
-			} else {
-				c, err = internet.DialSystem(gctx, net.TCPDestination(address, port), streamSettings.SocketSettings)
-			}
+			c, err := streamSettings.FinalMask.DialTCP(gctx, net.TCPDestination(address, port))
 			if err == nil {
 				if tlsConfig != nil {
 					config := tlsConfig.GetTLSConfig(tls.WithDestination(dest))
 					if fingerprint := tls.GetFingerprint(tlsConfig.Fingerprint); fingerprint != nil {
-						return tls.UClient(c, config, fingerprint), nil
-					} else { // Fallback to normal gRPC TLS
-						return tls.Client(c, config), nil
+						conn := tls.UClient(c, config, fingerprint).(*tls.UConn)
+						if err := conn.HandshakeContext(gctx); err != nil {
+							c.Close()
+							return nil, err
+						}
+						return conn, nil
 					}
+					return tls.Client(c, config), nil
 				}
 				if realityConfig != nil {
 					return reality.UClient(c, realityConfig, gctx, dest)
@@ -203,18 +226,6 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 	if err != nil {
 		return nil, err
 	}
-	key := dialerConf{dest, streamSettings}
-	if err := streamSettings.OnClose(func() error {
-		globalDialerAccess.Lock()
-		if globalDialerMap[key] == conn {
-			delete(globalDialerMap, key)
-		}
-		globalDialerAccess.Unlock()
-		return conn.Close()
-	}); err != nil {
-		conn.Close()
-		return nil, err
-	}
 	userAgent := grpcSettings.UserAgent
 	// It's NOT recommended to set the UA of gRPC connections to that of real browsers, as they are fundamentally incapable of initiating real gRPC connections.
 	if !grpcSettings.LiteralRequestFields {
@@ -231,8 +242,8 @@ func getGrpcClient(ctx context.Context, dest net.Destination, streamSettings *in
 	}
 	setUserAgent(conn, userAgent)
 	conn.Connect()
-	globalDialerMap[dialerConf{dest, streamSettings}] = conn
-	return conn, err
+	d.clients[dest] = conn
+	return conn, nil
 }
 
 // setUserAgent overrides the user-agent on a ClientConn to remove the

@@ -8,8 +8,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/readeem/mixray/internal/xray-core/app/stats"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
-	"github.com/readeem/mixray/internal/xray-core/features/stats"
 	"github.com/readeem/mixray/internal/xray-core/transport/internet/stat"
 )
 

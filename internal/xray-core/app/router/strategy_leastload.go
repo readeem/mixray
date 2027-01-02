@@ -8,11 +8,8 @@ import (
 	"time"
 
 	"github.com/readeem/mixray/internal/xray-core/app/observatory"
-	"github.com/readeem/mixray/internal/xray-core/common"
 	"github.com/readeem/mixray/internal/xray-core/common/dice"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
-	"github.com/readeem/mixray/internal/xray-core/core"
-	"github.com/readeem/mixray/internal/xray-core/features/extension"
 )
 
 // LeastLoadStrategy represents a least load balancing strategy
@@ -20,7 +17,7 @@ type LeastLoadStrategy struct {
 	settings *StrategyLeastLoadConfig
 	costs    *WeightManager
 
-	observer extension.Observatory
+	observer observatory.Observatory
 
 	ctx context.Context
 }
@@ -57,14 +54,6 @@ type node struct {
 	RTTAverage       time.Duration
 	RTTDeviation     time.Duration
 	RTTDeviationCost time.Duration
-}
-
-func (s *LeastLoadStrategy) InjectContext(ctx context.Context) {
-	s.ctx = ctx
-	common.Must(core.RequireFeatures(s.ctx, func(observatory extension.Observatory) error {
-		s.observer = observatory
-		return nil
-	}))
 }
 
 func (s *LeastLoadStrategy) PickOutbound(candidates []string) string {

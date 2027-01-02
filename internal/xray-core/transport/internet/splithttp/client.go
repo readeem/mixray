@@ -13,7 +13,9 @@ import (
 	"github.com/apernet/quic-go/http3"
 	"github.com/readeem/mixray/internal/xray-core/common"
 	"github.com/readeem/mixray/internal/xray-core/common/buf"
+	xctx "github.com/readeem/mixray/internal/xray-core/common/ctx"
 	"github.com/readeem/mixray/internal/xray-core/common/errors"
+	"github.com/readeem/mixray/internal/xray-core/common/http2"
 	"github.com/readeem/mixray/internal/xray-core/common/net"
 	"github.com/readeem/mixray/internal/xray-core/common/signal/done"
 )
@@ -31,14 +33,15 @@ type DialerClient interface {
 
 // implements splithttp.DialerClient in terms of direct network connections
 type DefaultDialerClient struct {
+	ctx             context.Context
+	cancel          context.CancelFunc
 	transportConfig *Config
 	client          *http.Client
 	closed          atomic.Bool
 	retired         atomic.Bool
-	httpVersion     string
 	uploadMu        sync.Mutex
 	idleUploads     []*H1Conn
-	dialUploadConn  func(ctxInner context.Context) (net.Conn, error)
+	dialUploadConn  http2.DialFunc
 }
 
 func (c *DefaultDialerClient) IsClosed() bool {
@@ -67,18 +70,20 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 	if body != nil {
 		method = c.transportConfig.GetNormalizedUplinkHTTPMethod() // stream-up/one
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	reqCtx, cancelReq := xctx.ContextWithParents(ctx, c.ctx)
+	req, err := http.NewRequestWithContext(reqCtx, method, url, body)
 	if err != nil {
+		cancelReq()
 		errors.LogInfoInner(ctx, err, "failed to create HTTP request for "+url)
 		return nil, nil, nil, err
 	}
 	c.transportConfig.FillStreamRequest(req, sessionId, "")
 
-	wrc := &WaitReadCloser{wait: done.New()}
+	wrc := &WaitReadCloser{wait: done.New(), cancel: cancelReq}
 	go func() {
 		resp, err := c.client.Do(req)
 		if err != nil {
-			if !uploadOnly && ctx.Err() == nil {
+			if !uploadOnly && reqCtx.Err() == nil {
 				c.closed.Store(true)
 				errors.LogInfoInner(ctx, err, "failed to "+method+" "+url)
 			}
@@ -107,30 +112,43 @@ func (c *DefaultDialerClient) OpenStream(ctx context.Context, url string, sessio
 			return nil, nil, nil, r.err
 		}
 		return wrc, r.remoteAddr, r.localAddr, nil
-	case <-ctx.Done():
+	case <-reqCtx.Done():
 		wrc.Close()
-		return nil, nil, nil, ctx.Err()
+		return nil, nil, nil, reqCtx.Err()
 	}
 }
 
 func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessionId string, seqStr string, payload buf.MultiBuffer) error {
+	if c.retired.Load() {
+		buf.ReleaseMulti(payload)
+		return errors.New("XHTTP client is closed")
+	}
 	method := c.transportConfig.GetNormalizedUplinkHTTPMethod()
-	req, err := http.NewRequestWithContext(ctx, method, url, nil)
+	reqCtx, cancelReq := xctx.ContextWithParents(ctx, c.ctx)
+	defer cancelReq()
+	req, err := http.NewRequestWithContext(reqCtx, method, url, nil)
 	if err != nil {
 		buf.ReleaseMulti(payload)
 		return err
 	}
 	c.transportConfig.FillPacketRequest(req, sessionId, seqStr, payload)
 
-	if c.retired.Load() {
-		return errors.New("XHTTP client is closed")
+	dialH1 := c.dialUploadConn
+	if t, ok := c.client.Transport.(*http2.ALPNTransport); ok {
+		dialH1, err = t.HTTP1Dialer(reqCtx)
+		if err != nil {
+			if reqCtx.Err() == nil {
+				c.closed.Store(true)
+			}
+			return err
+		}
 	}
-	if c.httpVersion == "1.1" {
-		return c.postPacketH1(ctx, req)
+	if dialH1 != nil {
+		return c.postPacketH1(reqCtx, req, dialH1)
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		if ctx.Err() == nil {
+		if reqCtx.Err() == nil {
 			c.closed.Store(true)
 		}
 		return err
@@ -145,7 +163,7 @@ func (c *DefaultDialerClient) PostPacket(ctx context.Context, url string, sessio
 	return nil
 }
 
-func (c *DefaultDialerClient) postPacketH1(ctx context.Context, req *http.Request) error {
+func (c *DefaultDialerClient) postPacketH1(ctx context.Context, req *http.Request, dialH1 http2.DialFunc) error {
 	request := new(bytes.Buffer)
 	request.Grow(512 + int(req.ContentLength))
 	if err := req.Write(request); err != nil {
@@ -158,7 +176,7 @@ func (c *DefaultDialerClient) postPacketH1(ctx context.Context, req *http.Reques
 			if c.retired.Load() {
 				return errors.New("XHTTP client is closed")
 			}
-			raw, err := c.dialUploadConn(ctx)
+			raw, err := dialH1(ctx)
 			if err != nil {
 				return err
 			}
@@ -231,6 +249,9 @@ func (c *DefaultDialerClient) Close() error {
 		return nil
 	}
 	c.closed.Store(true)
+	if c.cancel != nil {
+		c.cancel()
+	}
 	c.uploadMu.Lock()
 	idle := c.idleUploads
 	c.idleUploads = nil
@@ -247,6 +268,7 @@ func (c *DefaultDialerClient) Close() error {
 
 type WaitReadCloser struct {
 	wait   *done.Instance
+	cancel context.CancelFunc
 	reader atomic.Pointer[io.ReadCloser]
 }
 
@@ -273,6 +295,9 @@ func (w *WaitReadCloser) Read(b []byte) (int, error) {
 
 func (w *WaitReadCloser) Close() error {
 	w.wait.Close()
+	if w.cancel != nil {
+		w.cancel()
+	}
 	if p := w.reader.Swap(nil); p != nil {
 		return (*p).Close()
 	}
