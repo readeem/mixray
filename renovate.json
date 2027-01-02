@@ -18,12 +18,26 @@
     {
       "matchManagers": ["gomod"],
       "matchDepTypes": ["require", "indirect"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchDepTypes": ["require", "indirect"],
       "matchUpdateTypes": ["minor", "patch", "pin", "digest"],
       "groupName": "Go dependencies"
     },
     {
       "matchManagers": ["gomod"],
-      "matchPackageNames": ["github.com/metacubex/nftables"],
+      "matchPackageNames": ["github.com/apernet/quic-go"],
+      "enabled": false
+    },
+    {
+      "matchManagers": ["gomod"],
+      "matchPackageNames": [
+        "github.com/metacubex/bbolt",
+        "github.com/metacubex/nftables"
+      ],
       "matchUpdateTypes": ["digest"],
       "enabled": false
     },
