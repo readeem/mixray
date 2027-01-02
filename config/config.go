@@ -1695,9 +1695,13 @@ func parseAuthentication(rawRecords []string) []auth.AuthUser {
 }
 
 func parseIPV6(rawCfg *RawConfig) {
-	if !rawCfg.IPv6 || !verifyIP6() {
+	if !rawCfg.IPv6 {
 		rawCfg.DNS.FakeIPRange6 = ""
 		rawCfg.Tun.Inet6Address = nil
+		return
+	}
+	if !verifyIP6() {
+		rawCfg.DNS.FakeIPRange6 = ""
 	}
 }
 

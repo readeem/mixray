@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 
+	"github.com/readeem/mixray/common/atomic"
 	"github.com/readeem/mixray/common/observable"
 
 	log "github.com/sirupsen/logrus"
@@ -12,7 +13,7 @@ import (
 var (
 	logCh  = make(chan Event)
 	source = observable.NewObservable[Event](logCh)
-	level  = INFO
+	level  = atomic.NewInt32(int32(INFO))
 )
 
 func init() {
@@ -72,15 +73,15 @@ func UnSubscribe(sub observable.Subscription[Event]) {
 }
 
 func Level() LogLevel {
-	return level
+	return LogLevel(level.Load())
 }
 
 func SetLevel(newLevel LogLevel) {
-	level = newLevel
+	level.Store(int32(newLevel))
 }
 
 func print(data Event) {
-	if data.LogLevel < level {
+	if data.LogLevel < Level() {
 		return
 	}
 

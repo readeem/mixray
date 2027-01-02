@@ -2,7 +2,14 @@ package resolver
 
 import "net/netip"
 
-var DefaultHostMapper Enhancer
+var defaultHostMapper Enhancer
+
+func HostMapper() Enhancer {
+	stateMu.RLock()
+	mapper := defaultHostMapper
+	stateMu.RUnlock()
+	return mapper
+}
 
 type Enhancer interface {
 	FakeIPEnabled() bool
@@ -17,7 +24,7 @@ type Enhancer interface {
 }
 
 func FakeIPEnabled() bool {
-	if mapper := DefaultHostMapper; mapper != nil {
+	if mapper := HostMapper(); mapper != nil {
 		return mapper.FakeIPEnabled()
 	}
 
@@ -25,7 +32,7 @@ func FakeIPEnabled() bool {
 }
 
 func MappingEnabled() bool {
-	if mapper := DefaultHostMapper; mapper != nil {
+	if mapper := HostMapper(); mapper != nil {
 		return mapper.MappingEnabled()
 	}
 
@@ -33,7 +40,7 @@ func MappingEnabled() bool {
 }
 
 func IsFakeIP(ip netip.Addr) bool {
-	if mapper := DefaultHostMapper; mapper != nil {
+	if mapper := HostMapper(); mapper != nil {
 		return mapper.IsFakeIP(ip)
 	}
 
@@ -41,7 +48,7 @@ func IsFakeIP(ip netip.Addr) bool {
 }
 
 func IsFakeBroadcastIP(ip netip.Addr) bool {
-	if mapper := DefaultHostMapper; mapper != nil {
+	if mapper := HostMapper(); mapper != nil {
 		return mapper.IsFakeBroadcastIP(ip)
 	}
 
@@ -49,7 +56,7 @@ func IsFakeBroadcastIP(ip netip.Addr) bool {
 }
 
 func IsExistFakeIP(ip netip.Addr) bool {
-	if mapper := DefaultHostMapper; mapper != nil {
+	if mapper := HostMapper(); mapper != nil {
 		return mapper.IsExistFakeIP(ip)
 	}
 
@@ -57,13 +64,13 @@ func IsExistFakeIP(ip netip.Addr) bool {
 }
 
 func InsertHostByIP(ip netip.Addr, host string) {
-	if mapper := DefaultHostMapper; mapper != nil {
+	if mapper := HostMapper(); mapper != nil {
 		mapper.InsertHostByIP(ip, host)
 	}
 }
 
 func FindHostByIP(ip netip.Addr) (string, bool) {
-	if mapper := DefaultHostMapper; mapper != nil {
+	if mapper := HostMapper(); mapper != nil {
 		return mapper.FindHostByIP(ip)
 	}
 
@@ -71,14 +78,14 @@ func FindHostByIP(ip netip.Addr) (string, bool) {
 }
 
 func FlushFakeIP() error {
-	if mapper := DefaultHostMapper; mapper != nil {
+	if mapper := HostMapper(); mapper != nil {
 		return mapper.FlushFakeIP()
 	}
 	return nil
 }
 
 func StoreFakePoolState() {
-	if mapper := DefaultHostMapper; mapper != nil {
+	if mapper := HostMapper(); mapper != nil {
 		mapper.StoreFakePoolState()
 	}
 }

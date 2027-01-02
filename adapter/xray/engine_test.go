@@ -147,7 +147,7 @@ func TestEngineSwitchUsesMihomoWithoutStartingXray(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn.Close()
-	if bo.batch.engine != nil {
+	if bo.batch.Load().engine != nil {
 		t.Fatal("mihomo engine mode started an Xray instance")
 	}
 }
@@ -189,17 +189,17 @@ func TestStopClosesAndAllowsRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	bo := proxy.(*adapter.Proxy).ProxyAdapter.(*batchedOutbound)
-	if bo.batch.engine == nil {
+	if bo.batch.Load().engine == nil {
 		t.Fatal("Start did not initialize the Xray engine")
 	}
 	Stop(proxies)
-	if bo.batch.engine != nil {
+	if bo.batch.Load().engine != nil {
 		t.Fatal("Stop did not close the Xray engine")
 	}
 	if err := Start(proxies); err != nil {
 		t.Fatalf("Start after Stop: %v", err)
 	}
-	if bo.batch.engine == nil {
+	if bo.batch.Load().engine == nil {
 		t.Fatal("Start after Stop did not reinitialize the Xray engine")
 	}
 }
@@ -245,6 +245,7 @@ func TestResetClosesActiveEngineAndReconnects(t *testing.T) {
 	})
 	t.Cleanup(func() {
 		RetireProxy(proxyA)
+		RetireProxy(proxyB)
 		proxyA.Close()
 		proxyB.Close()
 	})
@@ -341,6 +342,77 @@ func TestBatchDialerProxyUsesNativeXray(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("entry proxy was not dialed")
+	}
+}
+
+func TestAdoptRefCountsPreventPrematureRetireAndCloseReplacedBatch(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { listener.Close() })
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- conn
+		}
+	}()
+	restoreEngine(t, C.EngineXray)
+
+	port := listener.Addr().(*net.TCPAddr).Port
+	mapping := map[string]any{
+		"name": "keep", "type": "vless", "server": "127.0.0.1", "port": port,
+		"uuid": "92d696db-0166-464e-91bb-b65f72b3d665",
+	}
+	oldProxy := prepareProxy(t, mapping, PrepareBatches(false))
+	newProxy := prepareProxy(t, mapping, PrepareBatches(false))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// Both oldProxy and newProxy have started engines (e.g. background health-check on newProxy).
+	oldConn, err := oldProxy.DialContext(ctx, &C.Metadata{Host: "example.test", DstPort: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer oldConn.Close()
+	oldPeer := <-accepted
+	defer oldPeer.Close()
+
+	newConn, err := newProxy.DialContext(ctx, &C.Metadata{Host: "example.test", DstPort: 80})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newConn.Close()
+	newPeer := <-accepted
+	defer newPeer.Close()
+
+	AdoptSlice([]C.Proxy{oldProxy}, []C.Proxy{newProxy})
+
+	// The replaced batch started on newProxy must be closed immediately on adoption.
+	_ = newPeer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var b [1]byte
+	if _, err := newPeer.Read(b[:]); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("replaced batch connection remained open after adoption: %v", err)
+	}
+
+	// Retiring oldProxy must decrement refcount without closing the adopted batch.
+	RetireProxy(oldProxy)
+	_ = oldPeer.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
+	if _, err := oldPeer.Read(b[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("retiring oldProxy closed adopted batch: %v", err)
+	}
+	_ = oldPeer.SetReadDeadline(time.Time{})
+
+	// Retiring newProxy drops the final reference and closes the adopted batch.
+	RetireProxy(newProxy)
+	_ = oldPeer.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := oldPeer.Read(b[:]); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("retiring final owner did not close batch: %v", err)
 	}
 }
 

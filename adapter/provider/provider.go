@@ -111,6 +111,9 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 		}
 		return
 	}
+	if xray.Engine() == C.EngineXray {
+		xray.AdoptSlice(bp.proxies, proxies)
+	}
 	for _, proxy := range bp.proxies {
 		xray.RetireProxy(proxy)
 	}
@@ -123,14 +126,16 @@ func (bp *baseProvider) setProxies(proxies []C.Proxy) {
 }
 
 func (bp *baseProvider) RetireProxies() {
-	bp.RetireUnusedProxies(nil)
-}
-
-func (bp *baseProvider) RetireUnusedProxies(active map[string]C.Proxy) {
 	bp.mutex.Lock()
 	defer bp.mutex.Unlock()
+	if bp.retired {
+		return
+	}
 	bp.retired = true
-	xray.RetireUnusedSlice(bp.proxies, active)
+	for _, proxy := range bp.proxies {
+		xray.RetireProxy(proxy)
+	}
+	bp.proxies = nil
 }
 
 func (bp *baseProvider) Close() error {

@@ -6,7 +6,7 @@ import (
 	D "github.com/miekg/dns"
 )
 
-var DefaultService Service
+var defaultService Service
 
 type Service interface {
 	ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error)
@@ -14,7 +14,10 @@ type Service interface {
 
 // ServeMsg with a dns.Msg, return resolve dns.Msg
 func ServeMsg(ctx context.Context, msg *D.Msg) (*D.Msg, error) {
-	if server := DefaultService; server != nil {
+	stateMu.RLock()
+	server := defaultService
+	stateMu.RUnlock()
+	if server != nil {
 		return server.ServeMsg(ctx, msg)
 	}
 

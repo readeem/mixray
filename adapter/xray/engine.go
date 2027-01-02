@@ -65,7 +65,6 @@ func PrepareBatches(customTrust bool) PrepareProxies {
 func prepareBatches(customTrust bool, roots func() *x509.CertPool) PrepareProxies {
 	keepNativeTrust := customTrust || ca.DisableSystemCa || ca.DisableEmbedCa
 	return func(proxies []ParsedProxy) {
-		batch := &outboundBatch{}
 		decoder := structure.NewDecoder(structure.Option{WeaklyTypedInput: true})
 		for _, entry := range proxies {
 			proxy := entry.Proxy.(*adapter.Proxy)
@@ -80,6 +79,10 @@ func prepareBatches(customTrust bool, roots func() *x509.CertPool) PrepareProxie
 			if !normalizeOptions(decoder, options) || !meta.usesNativeTLSName(options) {
 				continue
 			}
+			batch := &outboundBatch{
+				spec: ProxySpec{Name: proxy.Name(), Type: kind, Options: options},
+				refs: 1,
+			}
 			if meta.usesCertificateAuthorities(options) {
 				if keepNativeTrust {
 					continue
@@ -88,8 +91,9 @@ func prepareBatches(customTrust bool, roots func() *x509.CertPool) PrepareProxie
 				batch.useRoots = true
 			}
 
-			batch.specs = append(batch.specs, ProxySpec{Name: proxy.Name(), Type: kind, Options: options})
-			proxy.ProxyAdapter = &batchedOutbound{ProxyAdapter: proxy.ProxyAdapter.(outbound.ProxyAdapter), batch: batch}
+			bo := &batchedOutbound{ProxyAdapter: proxy.ProxyAdapter.(outbound.ProxyAdapter)}
+			bo.batch.Store(batch)
+			proxy.ProxyAdapter = bo
 		}
 	}
 }
@@ -103,11 +107,15 @@ func Start(proxies map[string]C.Proxy) error {
 		if bo == nil {
 			continue
 		}
-		if _, ok := seen[bo.batch]; ok {
+		batch := bo.batch.Load()
+		if batch == nil {
 			continue
 		}
-		seen[bo.batch] = struct{}{}
-		if err := bo.batch.start(); err != nil {
+		if _, ok := seen[batch]; ok {
+			continue
+		}
+		seen[batch] = struct{}{}
+		if err := batch.start(); err != nil {
 			return err
 		}
 	}
@@ -123,11 +131,15 @@ func Stop(proxies map[string]C.Proxy) {
 		if bo == nil {
 			continue
 		}
-		if _, ok := seen[bo.batch]; ok {
+		batch := bo.batch.Load()
+		if batch == nil {
 			continue
 		}
-		seen[bo.batch] = struct{}{}
-		bo.batch.stop()
+		if _, ok := seen[batch]; ok {
+			continue
+		}
+		seen[batch] = struct{}{}
+		batch.stop()
 	}
 }
 
@@ -142,11 +154,15 @@ func Reset(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
 		if bo == nil {
 			return
 		}
-		if _, ok := seen[bo.batch]; ok {
+		batch := bo.batch.Load()
+		if batch == nil {
 			return
 		}
-		seen[bo.batch] = struct{}{}
-		if engine := bo.batch.detach(); engine != nil {
+		if _, ok := seen[batch]; ok {
+			return
+		}
+		seen[batch] = struct{}{}
+		if engine := batch.detach(); engine != nil {
 			engines = append(engines, engine)
 		}
 	}
@@ -192,20 +208,18 @@ func (p *batchedOutbound) ProbeMeta(metadata *C.Metadata) outbound.ProbeMeta {
 	if Engine() != C.EngineXray || len(meta.Peers) != 1 || meta.Peers[0].Packet {
 		return meta
 	}
-	for _, spec := range p.batch.specs {
-		if spec.Name != p.Name() {
-			continue
+	batch := p.batch.Load()
+	if batch == nil {
+		return meta
+	}
+	options := fields(batch.spec.Options)
+	switch options.string("network") {
+	case "xhttp", "splithttp":
+		alpn, _ := options["alpn"].([]any)
+		if options["tls"] == true && len(options.object("reality-opts")) == 0 &&
+			slices.Equal(alpn, []any{"h3"}) {
+			meta.Peers = append(meta.Peers, outbound.ProbePeer{Address: p.Addr(), Packet: true})
 		}
-		options := fields(spec.Options)
-		switch options.string("network") {
-		case "xhttp", "splithttp":
-			alpn, _ := options["alpn"].([]any)
-			if options["tls"] == true && len(options.object("reality-opts")) == 0 &&
-				slices.Equal(alpn, []any{"h3"}) {
-				meta.Peers = append(meta.Peers, outbound.ProbePeer{Address: p.Addr(), Packet: true})
-			}
-		}
-		break
 	}
 	return meta
 }
@@ -214,32 +228,30 @@ func (p *batchedOutbound) PrepareProbeAdapter(ctx context.Context, hop C.Dialer,
 	if Engine() != C.EngineXray {
 		return nil, nil, nil
 	}
-	active, err := p.batch.get(p.Name())
+	batch := p.batch.Load()
+	if batch == nil {
+		return nil, nil, net.ErrClosed
+	}
+	active, err := batch.get(p.Name())
 	if err != nil || active == nil {
 		return nil, nil, err
 	}
 	if !lookup && hop == nil {
 		return &preferredOutbound{ProxyAdapter: p.ProxyAdapter, native: active, diagnose: true}, nil, nil
 	}
-	p.batch.mu.Lock()
-	specs, roots := p.batch.specs, p.batch.roots
-	p.batch.mu.Unlock()
-	for _, spec := range specs {
-		if spec.Name != p.Name() {
-			continue
-		}
-		var trust *x509.CertPool
-		if roots != nil {
-			trust = roots()
-		}
-		owner, err := New([]ProxySpec{spec}, probeNetwork{ctx, MihomoNetwork{Dialer: hop}}, trust)
-		if err != nil {
-			return nil, nil, err
-		}
-		prepared := &preferredOutbound{ProxyAdapter: p.ProxyAdapter, native: owner.Get(spec.Name), diagnose: true}
-		return prepared, func() { _ = owner.Close() }, nil
+	batch.mu.Lock()
+	spec, roots := batch.spec, batch.roots
+	batch.mu.Unlock()
+	var trust *x509.CertPool
+	if roots != nil {
+		trust = roots()
 	}
-	return nil, nil, nil
+	owner, err := New([]ProxySpec{spec}, probeNetwork{ctx, MihomoNetwork{Dialer: hop}}, trust)
+	if err != nil {
+		return nil, nil, err
+	}
+	prepared := &preferredOutbound{ProxyAdapter: p.ProxyAdapter, native: owner.Get(spec.Name), diagnose: true}
+	return prepared, func() { _ = owner.Close() }, nil
 }
 
 type probeNetwork struct {
@@ -255,84 +267,91 @@ func (n probeNetwork) ListenPacket(_ context.Context, address string, options So
 	return n.MihomoNetwork.ListenPacket(n.request, address, options)
 }
 
-// AdoptBatches reuses active Xray outbound batches whose normalized proxy specs
-// and trust policy are unchanged across a reload, keeping live connections open.
-func AdoptBatches(oldProxies, newProxies map[string]C.Proxy) {
+// AdoptBatches reuses active Xray outbounds whose normalized proxy spec and
+// trust policy are unchanged across a reload, keeping live connections open.
+func AdoptBatches(oldProxies map[string]C.Proxy, oldProviders map[string]P.ProxyProvider, newProxies map[string]C.Proxy, newProviders map[string]P.ProxyProvider) {
+	adoptBatches(collectProxies(oldProxies, oldProviders), collectProxies(newProxies, newProviders))
+}
+
+// AdoptSlice reuses active Xray outbounds across a single provider refresh.
+func AdoptSlice(oldProxies, newProxies []C.Proxy) {
+	adoptBatches(oldProxies, newProxies)
+}
+
+func collectProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) []C.Proxy {
+	list := make([]C.Proxy, 0, len(proxies))
+	for _, proxy := range proxies {
+		list = append(list, proxy)
+	}
+	for _, provider := range providers {
+		list = append(list, provider.Proxies()...)
+	}
+	return list
+}
+
+func adoptBatches(oldProxies, newProxies []C.Proxy) {
 	if len(oldProxies) == 0 || len(newProxies) == 0 {
 		return
 	}
 	seenOld := make(map[*outboundBatch]struct{})
-	var oldBatches []*outboundBatch
+	oldByName := make(map[string][]*outboundBatch)
 	for _, proxy := range oldProxies {
 		bo := batchOf(proxy)
 		if bo == nil {
 			continue
 		}
-		if _, seen := seenOld[bo.batch]; seen {
+		batch := bo.batch.Load()
+		if batch == nil {
 			continue
 		}
-		seenOld[bo.batch] = struct{}{}
-		if !bo.batch.isRetired() {
-			oldBatches = append(oldBatches, bo.batch)
+		if _, seen := seenOld[batch]; seen {
+			continue
+		}
+		seenOld[batch] = struct{}{}
+		if batch.adoptable() {
+			oldByName[batch.spec.Name] = append(oldByName[batch.spec.Name], batch)
 		}
 	}
-	if len(oldBatches) == 0 {
+	if len(oldByName) == 0 {
 		return
 	}
-	newGroups := make(map[*outboundBatch][]*batchedOutbound)
+	seenNew := make(map[*batchedOutbound]struct{})
+	claimed := make(map[*outboundBatch]struct{})
 	for _, proxy := range newProxies {
-		if bo := batchOf(proxy); bo != nil {
-			newGroups[bo.batch] = append(newGroups[bo.batch], bo)
+		bo := batchOf(proxy)
+		if bo == nil {
+			continue
 		}
-	}
-	for newBatch, outs := range newGroups {
-		for _, oldBatch := range oldBatches {
-			if oldBatch.useRoots == newBatch.useRoots && reflect.DeepEqual(oldBatch.specs, newBatch.specs) {
-				for _, bo := range outs {
-					bo.batch = oldBatch
-				}
+		if _, seen := seenNew[bo]; seen {
+			continue
+		}
+		seenNew[bo] = struct{}{}
+		current := bo.batch.Load()
+		if current == nil {
+			continue
+		}
+		for _, oldBatch := range oldByName[current.spec.Name] {
+			if _, used := claimed[oldBatch]; used {
+				continue
+			}
+			if current == oldBatch {
+				claimed[oldBatch] = struct{}{}
 				break
 			}
+			if !oldBatch.sameSpec(current) {
+				continue
+			}
+			if !oldBatch.tryAcquire() {
+				continue
+			}
+			if !bo.adopt(oldBatch) {
+				oldBatch.release()
+				break
+			}
+			claimed[oldBatch] = struct{}{}
+			break
 		}
 	}
-}
-
-// RetireUnused retires every proxy in oldProxies whose Xray batch is not still
-// referenced by activeProxies.
-func RetireUnused(oldProxies, activeProxies map[string]C.Proxy) {
-	active := activeBatches(activeProxies)
-	for _, proxy := range oldProxies {
-		retireIfUnused(proxy, active)
-	}
-}
-
-// RetireUnusedSlice retires every proxy in oldProxies whose Xray batch is not
-// still referenced by activeProxies.
-func RetireUnusedSlice(oldProxies []C.Proxy, activeProxies map[string]C.Proxy) {
-	active := activeBatches(activeProxies)
-	for _, proxy := range oldProxies {
-		retireIfUnused(proxy, active)
-	}
-}
-
-func activeBatches(proxies map[string]C.Proxy) map[*outboundBatch]struct{} {
-	active := make(map[*outboundBatch]struct{})
-	for _, proxy := range proxies {
-		if bo := batchOf(proxy); bo != nil {
-			active[bo.batch] = struct{}{}
-		}
-	}
-	return active
-}
-
-func retireIfUnused(proxy C.Proxy, active map[*outboundBatch]struct{}) {
-	if bo := batchOf(proxy); bo != nil {
-		if _, keep := active[bo.batch]; !keep {
-			bo.Retire()
-		}
-		return
-	}
-	RetireProxy(proxy)
 }
 
 func Wrap(base outbound.ProxyAdapter, native *Outbound) outbound.ProxyAdapter {
@@ -380,7 +399,7 @@ func (n MihomoNetwork) DialContext(ctx context.Context, address string, options 
 		ctx = WithBootstrapLookup(ctx)
 	}
 	opts := []dialer.Option{
-		dialer.WithResolver(resolver.ProxyServerHostResolver),
+		dialer.WithResolver(resolver.ProxyServer()),
 		dialer.WithTFO(options.TFO), dialer.WithMPTCP(options.MPTCP),
 	}
 	switch options.IPVersion {
@@ -413,7 +432,7 @@ func (m MihomoNetwork) ListenPacket(ctx context.Context, address string, options
 	}
 	ip, err := netip.ParseAddr(host)
 	if err != nil {
-		r := resolver.ProxyServerHostResolver
+		r := resolver.ProxyServer()
 		switch options.IPVersion {
 		case "ipv4":
 			ip, err = resolver.ResolveIPv4WithResolver(ctx, host, r)
@@ -517,19 +536,34 @@ func decodeOption[T any](decoder *structure.Decoder, value any) (T, error) {
 
 type outboundBatch struct {
 	mu       sync.Mutex
-	specs    []ProxySpec
+	spec     ProxySpec
 	roots    func() *x509.CertPool
 	useRoots bool
+	refs     int
 	started  bool
 	engine   *Outbounds
 	startErr error
 	retired  bool
 }
 
-func (b *outboundBatch) isRetired() bool {
+func (b *outboundBatch) adoptable() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.retired
+	return !b.retired && b.startErr == nil && b.refs > 0
+}
+
+func (b *outboundBatch) tryAcquire() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.retired || b.startErr != nil || b.refs <= 0 {
+		return false
+	}
+	b.refs++
+	return true
+}
+
+func (b *outboundBatch) sameSpec(other *outboundBatch) bool {
+	return b.useRoots == other.useRoots && reflect.DeepEqual(b.spec, other.spec)
 }
 
 func (b *outboundBatch) ensureStartedLocked() error {
@@ -543,14 +577,12 @@ func (b *outboundBatch) ensureStartedLocked() error {
 		if b.roots != nil {
 			roots = b.roots()
 		}
-		if len(b.specs) != 0 {
-			engine, err := newOutbounds(b.specs, MihomoNetwork{}, roots)
-			if err != nil {
-				log.Warnln("Xray outbounds unavailable: %s", err)
-			}
-			b.engine = engine
-			b.startErr = err
+		engine, err := newOutbounds([]ProxySpec{b.spec}, MihomoNetwork{}, roots)
+		if err != nil {
+			log.Warnln("Xray outbounds unavailable: %s", err)
 		}
+		b.engine = engine
+		b.startErr = err
 	}
 	return b.startErr
 }
@@ -597,8 +629,17 @@ func (b *outboundBatch) stop() {
 	}
 }
 
-func (b *outboundBatch) retire() {
+func (b *outboundBatch) release() {
 	b.mu.Lock()
+	if b.retired {
+		b.mu.Unlock()
+		return
+	}
+	b.refs--
+	if b.refs > 0 {
+		b.mu.Unlock()
+		return
+	}
 	b.retired = true
 	b.started = true
 	b.startErr = nil
@@ -615,18 +656,38 @@ func (b *outboundBatch) retire() {
 
 type batchedOutbound struct {
 	outbound.ProxyAdapter
-	batch *outboundBatch
+	mu      sync.Mutex
+	batch   atomic.Pointer[outboundBatch]
+	retired bool
 }
 
 func (p *batchedOutbound) active() (outbound.ProxyAdapter, error) {
 	if Engine() != C.EngineXray {
 		return p.ProxyAdapter, nil
 	}
-	native, err := p.batch.get(p.Name())
+	batch := p.batch.Load()
+	if batch == nil {
+		return p.ProxyAdapter, net.ErrClosed
+	}
+	native, err := batch.get(p.Name())
 	if err != nil || native == nil {
 		return p.ProxyAdapter, err
 	}
 	return Wrap(p.ProxyAdapter, native), nil
+}
+
+func (p *batchedOutbound) adopt(next *outboundBatch) bool {
+	p.mu.Lock()
+	if p.retired {
+		p.mu.Unlock()
+		return false
+	}
+	prev := p.batch.Swap(next)
+	p.mu.Unlock()
+	if prev != nil {
+		prev.release()
+	}
+	return true
 }
 
 func (p *batchedOutbound) DialContext(ctx context.Context, metadata *C.Metadata) (C.Conn, error) {
@@ -654,5 +715,15 @@ func (p *batchedOutbound) ResetConnection() {
 }
 
 func (p *batchedOutbound) Retire() {
-	p.batch.retire()
+	p.mu.Lock()
+	if p.retired {
+		p.mu.Unlock()
+		return
+	}
+	p.retired = true
+	batch := p.batch.Load()
+	p.mu.Unlock()
+	if batch != nil {
+		batch.release()
+	}
 }

@@ -24,26 +24,45 @@ var _CaCertificates []byte
 var DisableEmbedCa, _ = strconv.ParseBool(os.Getenv("DISABLE_EMBED_CA"))
 var DisableSystemCa, _ = strconv.ParseBool(os.Getenv("DISABLE_SYSTEM_CA"))
 
-func AddCertificate(certificate string) error {
-	mutex.Lock()
-	defer mutex.Unlock()
-
+func appendCertificate(pool *x509.CertPool, certificate string) error {
 	if certificate == "" {
 		return fmt.Errorf("certificate is empty")
 	}
+
+	if pool.AppendCertsFromPEM([]byte(certificate)) {
+		return nil
+	} else if cert, err := x509.ParseCertificate([]byte(certificate)); err == nil {
+		pool.AddCert(cert)
+		return nil
+	} else {
+		return fmt.Errorf("add certificate failed")
+	}
+}
+
+func AddCertificate(certificate string) error {
+	mutex.Lock()
+	defer mutex.Unlock()
 
 	if globalCertPool == nil {
 		initializeCertPool()
 	}
 
-	if globalCertPool.AppendCertsFromPEM([]byte(certificate)) {
-		return nil
-	} else if cert, err := x509.ParseCertificate([]byte(certificate)); err == nil {
-		globalCertPool.AddCert(cert)
-		return nil
-	} else {
-		return fmt.Errorf("add certificate failed")
+	return appendCertificate(globalCertPool, certificate)
+}
+
+func ReplaceCertificates(certificates []string) []error {
+	pool := NewCertPool()
+	var errs []error
+	for _, c := range certificates {
+		if err := appendCertificate(pool, c); err != nil {
+			errs = append(errs, fmt.Errorf("%s\nadd error: %w", c, err))
+		}
 	}
+
+	mutex.Lock()
+	globalCertPool = pool
+	mutex.Unlock()
+	return errs
 }
 
 func initializeCertPool() {

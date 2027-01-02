@@ -13,10 +13,10 @@ import (
 )
 
 func TestResolveTCPRouteReturnsStaticHostsDialDestination(t *testing.T) {
-	previousHosts := resolver.DefaultHosts
+	previousHosts := resolver.DefaultHosts()
 	previousProxies := tunnel.Proxies()
 	t.Cleanup(func() {
-		resolver.DefaultHosts = previousHosts
+		resolver.SetDefaultHosts(previousHosts)
 		tunnel.UpdateProxies(previousProxies, nil)
 		tunnel.OnSuspend()
 	})
@@ -26,7 +26,7 @@ func TestResolveTCPRouteReturnsStaticHostsDialDestination(t *testing.T) {
 	if err := hosts.Insert("target.example", resolver.HostValue{IPs: []netip.Addr{ip}}); err != nil {
 		t.Fatal(err)
 	}
-	resolver.DefaultHosts = resolver.NewHosts(hosts)
+	resolver.SetDefaultHosts(resolver.NewHosts(hosts))
 	proxy := adapter.NewProxy(outbound.NewDirect())
 	tunnel.UpdateProxies(map[string]constant.Proxy{proxy.Name(): proxy}, nil)
 	metadata := &constant.Metadata{Type: constant.INNER, Host: "target.example", DstPort: 443, SpecialProxy: proxy.Name()}

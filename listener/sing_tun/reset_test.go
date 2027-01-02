@@ -121,6 +121,7 @@ func TestResetProxyConnectionsDeduplicatesSharedXrayBatchAcrossProxiesAndProvide
 	})
 	t.Cleanup(func() {
 		xray.RetireProxy(proxyA)
+		xray.RetireProxy(proxyB)
 		xray.RetireProxy(providerOnly)
 		proxyA.Close()
 		proxyB.Close()

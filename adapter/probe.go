@@ -200,7 +200,7 @@ func probePacketDestinations(host, port string, lookup resolver.Resolver) ([]pro
 	ctx, cancel := context.WithTimeout(context.Background(), resolver.DefaultDNSTimeout)
 	defer cancel()
 	if lookup == nil {
-		lookup = resolver.ProxyServerHostResolver
+		lookup = resolver.ProxyServer()
 	}
 	ips, err := resolver.LookupIPWithResolver(ctx, host, lookup)
 	if err != nil {
