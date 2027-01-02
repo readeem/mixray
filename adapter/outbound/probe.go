@@ -174,6 +174,19 @@ func (t *TrustTunnel) ProbeMeta(metadata *C.Metadata) ProbeMeta {
 	return meta
 }
 
+func (n *Naive) ProbeMeta(metadata *C.Metadata) ProbeMeta {
+	meta := n.Base.ProbeMeta(metadata)
+	meta.addECH(echQueryHost(n.option.ECHOpts, n.option.SNI, n.option.Server))
+	meta.Peers[0].Packet = strings.EqualFold(n.option.Protocol, "quic")
+	return meta
+}
+
+func (s *Sudoku) ProbeMeta(metadata *C.Metadata) ProbeMeta {
+	meta := s.Base.ProbeMeta(metadata)
+	meta.Peers[0].Packet = s.client != nil && (s.option.UDPMode == "force" || (s.udpQUIC && metadata.NetWork == C.UDP))
+	return meta
+}
+
 func (w *WireGuard) ProbeMeta(_ *C.Metadata) ProbeMeta {
 	if len(w.option.Peers) == 0 {
 		return ProbeMeta{Peers: []ProbePeer{{Address: w.addr, Packet: true}}}
