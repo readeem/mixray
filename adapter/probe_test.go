@@ -21,8 +21,10 @@ import (
 	"github.com/readeem/mixray/adapter/xray"
 	"github.com/readeem/mixray/component/resolver"
 	"github.com/readeem/mixray/constant"
+	"github.com/readeem/mixray/constant/features"
 	proxyprovider "github.com/readeem/mixray/constant/provider"
 	mixdns "github.com/readeem/mixray/dns"
+	"github.com/readeem/mixray/transport/sudoku/tsudoku/session"
 )
 
 func TestPrepareProbeECHAndEndpoints(t *testing.T) {
@@ -68,6 +70,119 @@ func TestPrepareProbeECHAndEndpoints(t *testing.T) {
 			}
 			if !slices.Equal(hosts, tc.hosts) || !slices.Equal(ech, tc.ech) {
 				t.Fatalf("prepared hosts %v and ECH %v, want %v and %v", hosts, ech, tc.hosts, tc.ech)
+			}
+		})
+	}
+}
+
+func TestPrepareProbeNaiveAndSudokuV2(t *testing.T) {
+	hop := parseProbeProxy(t, map[string]any{"name": "hop", "type": "socks5", "server": "hop.example", "port": 1080, "udp": true})
+	proxies := map[string]constant.Proxy{hop.Name(): hop}
+	clientKey, _ := session.GenerateKey()
+	_, serverPub := session.GenerateKey()
+
+	type probeCase struct {
+		name      string
+		skip      bool
+		mapping   map[string]any
+		network   constant.NetWork
+		wantHosts []string
+		wantECH   []string
+	}
+	cases := []probeCase{
+		{
+			name: "Naive QUIC with ECH over dialer-proxy",
+			skip: features.NoNaive,
+			mapping: map[string]any{
+				"name": "naive-quic", "type": "naive", "server": "naive.example", "port": 443,
+				"protocol": "quic", "sni": "sni.example", "dialer-proxy": hop.Name(),
+				"ech-opts": map[string]any{"enable": true},
+			},
+			network:   constant.TCP,
+			wantHosts: []string{"naive.example", "hop.example"},
+			wantECH:   []string{"sni.example"},
+		},
+		{
+			name: "Naive HTTPS with ECH over dialer-proxy",
+			skip: features.NoNaive,
+			mapping: map[string]any{
+				"name": "naive-https", "type": "naive", "server": "naive.example", "port": 443,
+				"protocol": "https", "dialer-proxy": hop.Name(),
+				"ech-opts": map[string]any{"enable": true, "query-server-name": "ech.example"},
+			},
+			network:   constant.TCP,
+			wantHosts: []string{"hop.example"},
+			wantECH:   []string{"ech.example"},
+		},
+		{
+			name: "Sudoku v2 force QUIC over dialer-proxy",
+			mapping: map[string]any{
+				"name": "sudoku-force", "type": "sudoku", "server": "sudoku.example", "port": 443,
+				"key": clientKey, "server-key": serverPub, "udp-mode": "force", "dialer-proxy": hop.Name(),
+			},
+			network:   constant.TCP,
+			wantHosts: []string{"sudoku.example", "hop.example"},
+		},
+		{
+			name: "Sudoku v2 HTTP/3 httpmask force over dialer-proxy",
+			mapping: map[string]any{
+				"name": "sudoku-h3", "type": "sudoku", "server": "sudoku.example", "port": 443,
+				"key": clientKey, "server-key": serverPub, "udp-mode": "force", "dialer-proxy": hop.Name(),
+				"httpmask": map[string]any{"tls": true, "host": "mask.example"},
+			},
+			network:   constant.TCP,
+			wantHosts: []string{"sudoku.example", "hop.example"},
+		},
+		{
+			name: "Sudoku v2 udp-mode on TCP vs UDP over dialer-proxy",
+			mapping: map[string]any{
+				"name": "sudoku-on", "type": "sudoku", "server": "sudoku.example", "port": 443,
+				"key": clientKey, "server-key": serverPub, "udp-mode": "on", "dialer-proxy": hop.Name(),
+			},
+			network:   constant.UDP,
+			wantHosts: []string{"sudoku.example", "hop.example"},
+		},
+		{
+			name: "Sudoku v2 udp-mode on TCP uses TCP hop",
+			mapping: map[string]any{
+				"name": "sudoku-on-tcp", "type": "sudoku", "server": "sudoku.example", "port": 443,
+				"key": clientKey, "server-key": serverPub, "udp-mode": "on", "dialer-proxy": hop.Name(),
+			},
+			network:   constant.TCP,
+			wantHosts: []string{"hop.example"},
+		},
+	}
+
+	dnsResolver := probeResolver{addresses: map[string]netip.Addr{
+		"naive.example":  netip.MustParseAddr("192.0.2.10"),
+		"sudoku.example": netip.MustParseAddr("192.0.2.11"),
+		"hop.example":    netip.MustParseAddr("192.0.2.12"),
+	}}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.skip {
+				t.Skip("disabled by build tag")
+			}
+			proxy := parseProbeProxy(t, tc.mapping)
+			md := probeMetadata()
+			md.NetWork = tc.network
+			var hosts, ech []string
+			_, err := adapter.PrepareProbe(proxy, md, proxies, adapter.ProbeDNS{
+				Resolver: dnsResolver,
+				PrepareHost: func(host string) (bool, error) {
+					hosts = append(hosts, host)
+					return true, nil
+				},
+				PrepareECH: func(host string) error {
+					ech = append(ech, host)
+					return nil
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Equal(hosts, tc.wantHosts) || !slices.Equal(ech, tc.wantECH) {
+				t.Fatalf("prepared hosts %v and ECH %v, want %v and %v", hosts, ech, tc.wantHosts, tc.wantECH)
 			}
 		})
 	}
