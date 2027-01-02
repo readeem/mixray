@@ -33,7 +33,7 @@ require (
 	github.com/metacubex/fswatch v0.1.1
 	github.com/metacubex/gopacket v1.1.20-0.20230608035415-7e2f98a3e759
 	github.com/metacubex/gvisor v0.0.0-20260922041103-e2cbcd6e7400
-	github.com/metacubex/http v0.1.8
+	github.com/metacubex/http v0.2.1
 	github.com/metacubex/jls-quic-go v0.0.0-20260727080412-732f2fc9a34d
 	github.com/metacubex/jls-tls v0.0.0-20261230132921-7ad8dd603f29
 	github.com/metacubex/kcp-go v0.0.0-20260105040817-550693377604
@@ -60,7 +60,7 @@ require (
 	github.com/metacubex/tls v0.1.11
 	github.com/metacubex/utls v1.9.0-alpha.1
 	github.com/metacubex/wireguard-go v0.0.0-20250820062549-a6cecdd7f57f
-	github.com/metacubex/yq v0.0.0-20261215123954-15828c78238c
+	github.com/metacubex/yq v0.0.0-20261224073055-1a1981ebbd96
 	github.com/metacubex/zerotier-go v0.0.0-20260813124750-13fa6f45da5f
 	github.com/miekg/dns v1.1.75
 	github.com/mroth/weightedrand/v2 v2.1.0
@@ -102,7 +102,7 @@ require (
 require (
 	github.com/RyuaNerin/go-krypto v1.3.0 // indirect
 	github.com/Yawning/aez v0.0.0-20211027044916-e49e68abd344 // indirect
-	github.com/a8m/envsubst v1.4.2 // indirect
+	github.com/a8m/envsubst v1.4.3 // indirect
 	github.com/ajg/form v1.9.0 // indirect
 	github.com/akutz/memconn v0.1.0 // indirect
 	github.com/andybalholm/brotli v1.3.0 // indirect
@@ -111,12 +111,12 @@ require (
 	github.com/cilium/ebpf v0.22.0 // indirect
 	github.com/coder/websocket v1.8.17 // indirect
 	github.com/dunglas/httpsfv v1.1.2 // indirect
-	github.com/elliotchance/orderedmap v1.9.0 // indirect
+	github.com/elliotchance/orderedmap v1.10.0 // indirect
 	github.com/ericlagergren/aegis v0.0.0-20261226003530-0cee7297acbf // indirect
 	github.com/ericlagergren/polyval v0.0.0-20230805202542-18692a1b76f9 // indirect
 	github.com/ericlagergren/siv v0.0.0-20220507050439-0b757b3aa5f1 // indirect
 	github.com/ericlagergren/subtle v0.0.0-20220507045147-890d697da010 // indirect
-	github.com/fatih/color v1.18.0 // indirect
+	github.com/fatih/color v1.19.0 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/fxamacker/cbor/v2 v2.10.0 // indirect
 	github.com/gaukas/godicttls v0.0.4 // indirect
@@ -134,7 +134,7 @@ require (
 	github.com/klauspost/reedsolomon v1.15.0 // indirect
 	github.com/koron/go-ssdp v0.9.2 // indirect
 	github.com/libp2p/go-netroute v0.4.0 // indirect
-	github.com/mattn/go-colorable v0.1.14 // indirect
+	github.com/mattn/go-colorable v0.1.16 // indirect
 	github.com/mattn/go-isatty v0.0.24 // indirect
 	github.com/mdlayher/socket v0.8.0 // indirect
 	github.com/metacubex/ascon v0.1.0 // indirect
@@ -147,6 +147,7 @@ require (
 	github.com/metacubex/sha3 v0.1.1 // indirect
 	github.com/metacubex/tailscale-wireguard-go v0.0.0-20260725073821-e61ab99cede2 // indirect
 	github.com/metacubex/wazero v1.11.0 // indirect
+	github.com/metacubex/x-text v0.1.0 // indirect
 	github.com/metacubex/yamux v0.0.0-20250918083631-dd5f17c0be49 // indirect
 	github.com/mitchellh/go-ps v1.0.0 // indirect
 	github.com/molecule-man/go-brrr v1.3.1 // indirect
