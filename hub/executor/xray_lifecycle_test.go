@@ -133,6 +133,140 @@ func TestReloadAndProviderRefreshRetireActiveOutbounds(t *testing.T) {
 		requireRetired(t, cfg.Proxies["Wrapped"], wire)
 	})
 
+	t.Run("unchanged proxy stays open when other proxies change", func(t *testing.T) {
+		const (
+			uuidA = "92d696db-0166-464e-91bb-b65f72b3d665"
+			uuidB = "11111111-1111-4111-8111-111111111111"
+		)
+		proxyLine := func(name, uuid string) string {
+			return fmt.Sprintf("  - {name: %s, type: vless, server: 127.0.0.1, port: %d, uuid: %s}\n", name, port, uuid)
+		}
+		requireOpen := func(t *testing.T, wire net.Conn, context string) {
+			t.Helper()
+			if err := wire.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			var b [1]byte
+			if _, err := wire.Read(b[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+				t.Fatalf("%s closed active connection: %v", context, err)
+			}
+			_ = wire.SetReadDeadline(time.Time{})
+		}
+
+		first := parse(t, []byte("proxies:\n"+proxyLine("Keep", uuidA)+proxyLine("Drop", uuidA)))
+		executor.ApplyConfig(first, true)
+		t.Cleanup(executor.Shutdown)
+		wireKeep := holdOutbound(t, listener, first.Proxies["Keep"])
+		wireDrop := holdOutbound(t, listener, first.Proxies["Drop"])
+
+		// Add an unrelated proxy and reorder existing proxies.
+		second := parse(t, []byte("proxies:\n"+proxyLine("Added", uuidA)+proxyLine("Drop", uuidA)+proxyLine("Keep", uuidA)))
+		executor.ApplyConfig(second, true)
+		requireOpen(t, wireKeep, "reload adding and reordering proxies")
+		requireOpen(t, wireDrop, "reload adding and reordering proxies")
+		wireAdded := holdOutbound(t, listener, second.Proxies["Added"])
+
+		// Modify Drop and remove Added while Keep stays identical.
+		third := parse(t, []byte("proxies:\n"+proxyLine("Keep", uuidA)+proxyLine("Drop", uuidB)))
+		executor.ApplyConfig(third, true)
+		requireOpen(t, wireKeep, "reload modifying Drop and removing Added")
+		requireRetired(t, second.Proxies["Drop"], wireDrop)
+		requireRetired(t, second.Proxies["Added"], wireAdded)
+		holdOutbound(t, listener, third.Proxies["Drop"])
+	})
+
+	t.Run("provider refresh keeps unchanged proxy open", func(t *testing.T) {
+		const uuidA = "92d696db-0166-464e-91bb-b65f72b3d665"
+		proxyLine := func(name string) string {
+			return fmt.Sprintf("  - {name: %s, type: vless, server: 127.0.0.1, port: %d, uuid: %s}\n", name, port, uuidA)
+		}
+		cfg := parse(t, []byte("proxy-providers:\n  file:\n    type: file\n    path: ./provider-partial.yaml\n"))
+		provider := cfg.Providers["file"]
+		t.Cleanup(func() { provider.(io.Closer).Close() })
+		refresh := func(lines ...string) map[string]C.Proxy {
+			t.Helper()
+			body := "proxies:\n"
+			for _, line := range lines {
+				body += line
+			}
+			if err := os.WriteFile(filepath.Join(home, "provider-partial.yaml"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := provider.Update(); err != nil {
+				t.Fatal(err)
+			}
+			out := make(map[string]C.Proxy)
+			for _, p := range provider.Proxies() {
+				out[p.Name()] = p
+			}
+			return out
+		}
+
+		first := refresh(proxyLine("Keep"), proxyLine("Drop"))
+		wireKeep := holdOutbound(t, listener, first["Keep"])
+		wireDrop := holdOutbound(t, listener, first["Drop"])
+
+		second := refresh(proxyLine("Added"), proxyLine("Keep"))
+		if err := wireKeep.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := wireKeep.Read(b[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("provider refresh closed unchanged proxy connection: %v", err)
+		}
+		_ = wireKeep.SetReadDeadline(time.Time{})
+		requireRetired(t, first["Drop"], wireDrop)
+		holdOutbound(t, listener, second["Added"])
+	})
+
+	t.Run("config reload with file proxy-provider keeps unchanged proxy open", func(t *testing.T) {
+		const uuidA = "92d696db-0166-464e-91bb-b65f72b3d665"
+		proxyLine := func(name string) string {
+			return fmt.Sprintf("  - {name: %s, type: vless, server: 127.0.0.1, port: %d, uuid: %s}\n", name, port, uuidA)
+		}
+		writeProvider := func(lines ...string) {
+			t.Helper()
+			body := "proxies:\n"
+			for _, line := range lines {
+				body += line
+			}
+			if err := os.WriteFile(filepath.Join(home, "reload-provider.yaml"), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cfgBytes := []byte("proxy-providers:\n  file:\n    type: file\n    path: ./reload-provider.yaml\n")
+
+		writeProvider(proxyLine("Keep"), proxyLine("Drop"))
+		first := parse(t, cfgBytes)
+		executor.ApplyConfig(first, true)
+		t.Cleanup(executor.Shutdown)
+		byName := func(ps []C.Proxy) map[string]C.Proxy {
+			m := make(map[string]C.Proxy, len(ps))
+			for _, p := range ps {
+				m[p.Name()] = p
+			}
+			return m
+		}
+		firstProxies := byName(first.Providers["file"].Proxies())
+		wireKeep := holdOutbound(t, listener, firstProxies["Keep"])
+		wireDrop := holdOutbound(t, listener, firstProxies["Drop"])
+
+		writeProvider(proxyLine("Added"), proxyLine("Keep"))
+		second := parse(t, cfgBytes)
+		executor.ApplyConfig(second, false)
+		if err := wireKeep.SetReadDeadline(time.Now().Add(50 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		var b [1]byte
+		if _, err := wireKeep.Read(b[:]); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("config reload closed unchanged file-provider proxy connection: %v", err)
+		}
+		_ = wireKeep.SetReadDeadline(time.Time{})
+		requireRetired(t, firstProxies["Drop"], wireDrop)
+		secondProxies := byName(second.Providers["file"].Proxies())
+		holdOutbound(t, listener, secondProxies["Added"])
+	})
+
 	t.Run("provider refresh", func(t *testing.T) {
 		cfg := parse(t, []byte("proxy-providers:\n  file:\n    type: file\n    path: ./provider.yaml\n"))
 		provider := cfg.Providers["file"]

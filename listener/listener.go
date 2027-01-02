@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	"github.com/readeem/mixray/adapter/inbound"
+	"github.com/readeem/mixray/component/iface"
 	C "github.com/readeem/mixray/constant"
 	LC "github.com/readeem/mixray/listener/config"
 	"github.com/readeem/mixray/listener/http"
@@ -42,7 +43,7 @@ var (
 	tunnelTCPListeners  = map[string]*LT.Listener{}
 	tunnelUDPListeners  = map[string]*LT.PacketConn{}
 	inboundListeners    = map[string]C.InboundListener{}
-	tunLister           *sing_tun.Listener
+	tunLister           tunListener
 	shadowSocksListener C.MultiAddrListener
 	vmessListener       *sing_vmess.Listener
 	tuicListener        *tuic.Listener
@@ -62,7 +63,21 @@ var (
 
 	LastTunConf  LC.Tun
 	LastTuicConf LC.TuicServer
+
+	newTunListener = func(conf LC.Tun, tunnel C.Tunnel) (tunListener, error) {
+		return sing_tun.New(conf, tunnel)
+	}
+	verifyIP6 = iface.VerifyIP6
 )
+
+type tunListener interface {
+	Address() string
+	Config() LC.Tun
+	OnReload()
+	Close() error
+}
+
+var _ tunListener = (*sing_tun.Listener)(nil)
 
 type Ports struct {
 	Port              int    `json:"port"`
@@ -75,6 +90,8 @@ type Ports struct {
 }
 
 func GetTunConf() LC.Tun {
+	tunMux.Lock()
+	defer tunMux.Unlock()
 	if tunLister == nil {
 		return LastTunConf
 	}
@@ -525,7 +542,12 @@ func ReCreateTun(tunConf LC.Tun, tunnel C.Tunnel) {
 		return
 	}
 
-	lister, err := sing_tun.New(tunConf, tunnel)
+	startConf := tunConf
+	if len(startConf.Inet6Address) > 0 && !verifyIP6() {
+		startConf.Inet6Address = nil
+	}
+
+	lister, err := newTunListener(startConf, tunnel)
 	if err != nil {
 		return
 	}
@@ -725,5 +747,8 @@ func closeTunListener() {
 }
 
 func Cleanup() {
+	tunMux.Lock()
+	defer tunMux.Unlock()
 	closeTunListener()
+	LastTunConf = LC.Tun{}
 }

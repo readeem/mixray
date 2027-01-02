@@ -83,6 +83,7 @@ const socketPrefix = "mixray/"
 var (
 	nextRuntime    atomic.Uint64
 	policies       sync.Map
+	instanceInitMu sync.Mutex
 	errUnreachable = errors.New("could not connect through the Xray outbound")
 )
 
@@ -143,10 +144,12 @@ func New(configs []ProxySpec, network Network, roots *x509.CertPool) (*Outbounds
 		return nil, err
 	}
 	cfg.Outbound = handlers
+	instanceInitMu.Lock()
 	o.instance, err = xcore.NewWithContext(tls.WithRootCAs(ctx, roots), cfg)
 	if err == nil {
 		err = o.instance.Start()
 	}
+	instanceInitMu.Unlock()
 	if err != nil {
 		o.Close()
 		// Xray config and start errors can contain credentials.

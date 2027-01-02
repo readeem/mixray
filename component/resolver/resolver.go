@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"sync"
 	"time"
 
+	"github.com/readeem/mixray/common/atomic"
 	"github.com/readeem/mixray/common/utils"
 	"github.com/readeem/mixray/component/trie"
 
@@ -15,28 +17,80 @@ import (
 )
 
 var (
-	// DefaultResolver aim to resolve ip
-	DefaultResolver Resolver
+	stateMu sync.RWMutex
 
-	// ProxyServerHostResolver resolve ip for proxies server host, only nil when DefaultResolver is nil
-	ProxyServerHostResolver Resolver
-
-	// DirectHostResolver resolve ip for direct outbound host, only nil when DefaultResolver is nil
-	DirectHostResolver Resolver
+	defaultResolver         Resolver
+	proxyServerHostResolver Resolver
+	directHostResolver      Resolver
+	defaultHosts            = NewHosts(trie.New[HostValue]())
 
 	// SystemResolver always using system dns, and was init in dns module
 	SystemResolver Resolver
 
-	// DisableIPv6 means don't resolve ipv6 host
-	// default value is true
-	DisableIPv6 = true
-
-	// DefaultHosts aim to resolve hosts
-	DefaultHosts = NewHosts(trie.New[HostValue]())
+	disableIPv6 = atomic.NewBool(true)
 
 	// DefaultDNSTimeout defined the default dns request timeout
 	DefaultDNSTimeout = time.Second * 5
 )
+
+func Default() Resolver {
+	stateMu.RLock()
+	r := defaultResolver
+	stateMu.RUnlock()
+	return r
+}
+
+func ProxyServer() Resolver {
+	stateMu.RLock()
+	r := proxyServerHostResolver
+	stateMu.RUnlock()
+	return r
+}
+
+func SetProxyServer(r Resolver) {
+	stateMu.Lock()
+	proxyServerHostResolver = r
+	stateMu.Unlock()
+}
+
+func Direct() Resolver {
+	stateMu.RLock()
+	r := directHostResolver
+	stateMu.RUnlock()
+	return r
+}
+
+func DefaultHosts() Hosts {
+	stateMu.RLock()
+	h := defaultHosts
+	stateMu.RUnlock()
+	return h
+}
+
+func SetDefaultHosts(h Hosts) {
+	stateMu.Lock()
+	defaultHosts = h
+	stateMu.Unlock()
+}
+
+func DisableIPv6() bool {
+	return disableIPv6.Load()
+}
+
+func SetDisableIPv6(disabled bool) {
+	disableIPv6.Store(disabled)
+}
+
+func SetDNS(def, proxy, direct Resolver, mapper Enhancer, service Service, useSysHosts bool) {
+	stateMu.Lock()
+	defaultResolver = def
+	proxyServerHostResolver = proxy
+	directHostResolver = direct
+	defaultHostMapper = mapper
+	defaultService = service
+	stateMu.Unlock()
+	useSystemHosts.Store(useSysHosts)
+}
 
 var (
 	ErrIPNotFound   = errors.New("couldn't find ip")
@@ -72,7 +126,8 @@ func lookupResolver(ctx context.Context, fallback Resolver) Resolver {
 // LookupIPv4WithResolver same as LookupIPv4, but with a resolver
 func LookupIPv4WithResolver(ctx context.Context, host string, r Resolver) ([]netip.Addr, error) {
 	r = lookupResolver(ctx, r)
-	if node, ok := DefaultHosts.Search(host, false); ok {
+	hosts := DefaultHosts()
+	if node, ok := hosts.Search(host, false); ok {
 		if addrs := utils.Filter(node.IPs, func(ip netip.Addr) bool {
 			return ip.Is4()
 		}); len(addrs) > 0 {
@@ -98,7 +153,7 @@ func LookupIPv4WithResolver(ctx context.Context, host string, r Resolver) ([]net
 
 // LookupIPv4 with a host, return ipv4 list
 func LookupIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
-	return LookupIPv4WithResolver(ctx, host, DefaultResolver)
+	return LookupIPv4WithResolver(ctx, host, Default())
 }
 
 // ResolveIPv4WithResolver same as ResolveIPv4, but with a resolver
@@ -114,17 +169,18 @@ func ResolveIPv4WithResolver(ctx context.Context, host string, r Resolver) (neti
 
 // ResolveIPv4 with a host, return ipv4
 func ResolveIPv4(ctx context.Context, host string) (netip.Addr, error) {
-	return ResolveIPv4WithResolver(ctx, host, DefaultResolver)
+	return ResolveIPv4WithResolver(ctx, host, Default())
 }
 
 // LookupIPv6WithResolver same as LookupIPv6, but with a resolver
 func LookupIPv6WithResolver(ctx context.Context, host string, r Resolver) ([]netip.Addr, error) {
 	r = lookupResolver(ctx, r)
-	if DisableIPv6 {
+	if DisableIPv6() {
 		return nil, ErrIPv6Disabled
 	}
 
-	if node, ok := DefaultHosts.Search(host, false); ok {
+	hosts := DefaultHosts()
+	if node, ok := hosts.Search(host, false); ok {
 		if addrs := utils.Filter(node.IPs, func(ip netip.Addr) bool {
 			return ip.Is6()
 		}); len(addrs) > 0 {
@@ -149,7 +205,7 @@ func LookupIPv6WithResolver(ctx context.Context, host string, r Resolver) ([]net
 
 // LookupIPv6 with a host, return ipv6 list
 func LookupIPv6(ctx context.Context, host string) ([]netip.Addr, error) {
-	return LookupIPv6WithResolver(ctx, host, DefaultResolver)
+	return LookupIPv6WithResolver(ctx, host, Default())
 }
 
 // ResolveIPv6WithResolver same as ResolveIPv6, but with a resolver
@@ -164,22 +220,23 @@ func ResolveIPv6WithResolver(ctx context.Context, host string, r Resolver) (neti
 }
 
 func ResolveIPv6(ctx context.Context, host string) (netip.Addr, error) {
-	return ResolveIPv6WithResolver(ctx, host, DefaultResolver)
+	return ResolveIPv6WithResolver(ctx, host, Default())
 }
 
 // LookupIPWithResolver same as LookupIP, but with a resolver
 func LookupIPWithResolver(ctx context.Context, host string, r Resolver) ([]netip.Addr, error) {
 	r = lookupResolver(ctx, r)
-	if node, ok := DefaultHosts.Search(host, false); ok {
+	hosts := DefaultHosts()
+	if node, ok := hosts.Search(host, false); ok {
 		return node.IPs, nil
 	}
 
 	if r != nil && r.Invalid() {
-		if DisableIPv6 {
+		if DisableIPv6() {
 			return r.LookupIPv4(ctx, host)
 		}
 		return r.LookupIP(ctx, host)
-	} else if DisableIPv6 {
+	} else if DisableIPv6() {
 		return LookupIPv4WithResolver(ctx, host, r)
 	}
 
@@ -193,7 +250,7 @@ func LookupIPWithResolver(ctx context.Context, host string, r Resolver) ([]netip
 
 // LookupIP with a host, return ip
 func LookupIP(ctx context.Context, host string) ([]netip.Addr, error) {
-	return LookupIPWithResolver(ctx, host, DefaultResolver)
+	return LookupIPWithResolver(ctx, host, Default())
 }
 
 // ResolveIPWithResolver same as ResolveIP, but with a resolver
@@ -213,7 +270,7 @@ func ResolveIPWithResolver(ctx context.Context, host string, r Resolver) (netip.
 
 // ResolveIP with a host, return ip and priority return TypeA
 func ResolveIP(ctx context.Context, host string) (netip.Addr, error) {
-	return ResolveIPWithResolver(ctx, host, DefaultResolver)
+	return ResolveIPWithResolver(ctx, host, Default())
 }
 
 // ResolveIPPrefer6WithResolver same as ResolveIP, but with a resolver
@@ -233,7 +290,7 @@ func ResolveIPPrefer6WithResolver(ctx context.Context, host string, r Resolver) 
 
 // ResolveIPPrefer6 with a host, return ip and priority return TypeAAAA
 func ResolveIPPrefer6(ctx context.Context, host string) (netip.Addr, error) {
-	return ResolveIPPrefer6WithResolver(ctx, host, DefaultResolver)
+	return ResolveIPPrefer6WithResolver(ctx, host, Default())
 }
 
 func ResolveECHWithResolver(ctx context.Context, host string, r Resolver) ([]byte, error) {
@@ -245,19 +302,19 @@ func ResolveECHWithResolver(ctx context.Context, host string, r Resolver) ([]byt
 }
 
 func ResolveECH(ctx context.Context, host string) ([]byte, error) {
-	return ResolveECHWithResolver(ctx, host, DefaultResolver)
+	return ResolveECHWithResolver(ctx, host, Default())
 }
 
 func ClearCache() {
-	if DefaultResolver != nil {
-		go DefaultResolver.ClearCache()
+	if r := Default(); r != nil {
+		go r.ClearCache()
 	}
 	go SystemResolver.ClearCache() // SystemResolver unneeded check nil
 }
 
 func ResetConnection() {
-	if DefaultResolver != nil {
-		go DefaultResolver.ResetConnection()
+	if r := Default(); r != nil {
+		go r.ResetConnection()
 	}
 	go SystemResolver.ResetConnection() // SystemResolver unneeded check nil
 }

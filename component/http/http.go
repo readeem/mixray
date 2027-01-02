@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/readeem/mixray/common/atomic"
 	"github.com/readeem/mixray/component/ca"
 	"github.com/readeem/mixray/component/dialer"
 	C "github.com/readeem/mixray/constant"
@@ -18,15 +19,15 @@ import (
 )
 
 var (
-	ua string
+	ua = atomic.NewTypedValue[string]("")
 )
 
 func UA() string {
-	return ua
+	return ua.Load()
 }
 
 func SetUA(UA string) {
-	ua = UA
+	ua.Store(UA)
 }
 
 func HttpRequest(ctx context.Context, url, method string, header map[string][]string, body io.Reader, options ...Option) (*http.Response, error) {

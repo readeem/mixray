@@ -2,13 +2,10 @@ package config
 
 import (
 	"fmt"
-	"net"
-	"net/netip"
-	"os"
-	"strconv"
 
 	"github.com/readeem/mixray/adapter/outboundgroup"
 	"github.com/readeem/mixray/common/structure"
+	"github.com/readeem/mixray/component/iface"
 	C "github.com/readeem/mixray/constant"
 )
 
@@ -185,22 +182,4 @@ func validateDialerProxies(proxies map[string]C.Proxy) error {
 	return nil
 }
 
-func verifyIP6() bool {
-	if skip, _ := strconv.ParseBool(os.Getenv("SKIP_SYSTEM_IPV6_CHECK")); skip {
-		return true
-	}
-	if iAddrs, err := net.InterfaceAddrs(); err == nil {
-		for _, addr := range iAddrs {
-			if prefix, err := netip.ParsePrefix(addr.String()); err == nil {
-				if addr := prefix.Addr().Unmap(); addr.Is6() && addr.IsGlobalUnicast() {
-					return true
-				}
-			}
-		}
-	} else {
-		// eg: Calling net.InterfaceAddrs() fails on Android SDK 30
-		// https://github.com/golang/go/issues/40569
-		return true // just ignore
-	}
-	return false
-}
+var verifyIP6 = iface.VerifyIP6

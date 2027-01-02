@@ -87,35 +87,56 @@ func ApplyConfig(cfg *config.Config, force bool) {
 	defer mux.Unlock()
 	log.SetLevel(cfg.General.LogLevel)
 
-	tunnel.OnSuspend()
+	liveReload := tunnel.Status() == tunnel.Running
+	if !liveReload {
+		tunnel.OnSuspend()
+	}
 
-	ca.ResetCertificate()
-	for _, c := range cfg.TLS.CustomTrustCert {
-		if err := ca.AddCertificate(c); err != nil {
-			log.Warnln("%s\nadd error: %s", c, err.Error())
-		}
+	for _, err := range ca.ReplaceCertificates(cfg.TLS.CustomTrustCert) {
+		log.Warnln("%s", err.Error())
 	}
 
 	updateExperimental(cfg.Experimental)
 	updateUsers(cfg.Users)
-	updateProxies(cfg.Proxies, cfg.Providers, cfg.General.Engine)
-	updateRules(cfg.Rules, cfg.SubRules, cfg.RuleProviders)
-	updateSniffer(cfg.Sniffer)
 	updateHosts(cfg.Hosts)
-	updateGeneral(cfg.General, true)
-	updateDNS(cfg.DNS, cfg.General.IPv6)
-	updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
-	updateListeners(cfg.General, cfg.Listeners, force)
-	updateTun(cfg.General) // tun should not care "force"
-	updateIPTables(cfg)
-	updateTunnels(cfg.Tunnels)
+	if liveReload {
+		updateGeneralSettings(cfg.General, true)
+		updateDNS(cfg.DNS, cfg.General.IPv6)
+		updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
+		updateListeners(cfg.General, cfg.Listeners, force)
+		updateTun(cfg.General) // tun should not care "force"
+		updateIPTables(cfg)
+		updateTunnels(cfg.Tunnels)
 
-	tunnel.OnInnerLoading()
+		oldProxies := tunnel.Proxies()
+		if cfg.General.Engine == C.EngineXray {
+			xray.AdoptBatches(oldProxies, nil, cfg.Proxies, nil)
+		} else {
+			xray.SetEngine(cfg.General.Engine)
+		}
+		tunnel.SetLoadingProxies(cfg.Proxies)
+		defer tunnel.SetLoadingProxies(nil)
+		initInnerTcp()
+		loadProvider(cfg.Providers)
+		updateProfile(cfg)
+		loadProvider(cfg.RuleProviders)
+		updateRouting(cfg)
+	} else {
+		updateRouting(cfg)
+		updateGeneral(cfg.General, true)
+		updateDNS(cfg.DNS, cfg.General.IPv6)
+		updateNTP(cfg.NTP) // initialize NTP after DNS because an NTP server may be a hostname.
+		updateListeners(cfg.General, cfg.Listeners, force)
+		updateTun(cfg.General) // tun should not care "force"
+		updateIPTables(cfg)
+		updateTunnels(cfg.Tunnels)
 
-	initInnerTcp()
-	loadProvider(cfg.Providers)
-	updateProfile(cfg)
-	loadProvider(cfg.RuleProviders)
+		tunnel.OnInnerLoading()
+		initInnerTcp()
+		loadProvider(cfg.Providers)
+		updateProfile(cfg)
+		loadProvider(cfg.RuleProviders)
+	}
 	runtime.GC()
 	tunnel.OnRunning()
 	updateUpdater(cfg)
@@ -158,7 +179,7 @@ func GetGeneral() *config.General {
 		Engine:       xray.Engine(),
 		UnifiedDelay: adapter.UnifiedDelay.Load(),
 		LogLevel:     log.Level(),
-		IPv6:         !resolver.DisableIPv6,
+		IPv6:         !resolver.DisableIPv6(),
 		Interface:    dialer.DefaultInterface.Load(),
 		RoutingMark:  int(dialer.DefaultRoutingMark.Load()),
 		GeoXUrl: config.GeoXUrl{
@@ -239,11 +260,7 @@ func updateNTP(c *config.NTP) {
 
 func updateDNS(c *config.DNS, generalIPv6 bool) {
 	if !c.Enable {
-		resolver.DefaultResolver = nil
-		resolver.DefaultHostMapper = nil
-		resolver.DefaultService = nil
-		resolver.ProxyServerHostResolver = nil
-		resolver.DirectHostResolver = nil
+		resolver.SetDNS(nil, nil, nil, nil, nil, false)
 		dns.ReCreateServer("", nil, nil)
 		return
 	}
@@ -278,28 +295,23 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 	})
 
 	// reuse cache of old host mapper
-	if old := resolver.DefaultHostMapper; old != nil {
+	if old := resolver.HostMapper(); old != nil {
 		m.PatchFrom(old.(*dns.ResolverEnhancer))
 	}
 
 	s := dns.NewService(r, m)
 
-	resolver.DefaultResolver = r
-	resolver.DefaultHostMapper = m
-	resolver.DefaultService = s
-	resolver.UseSystemHosts = c.UseSystemHosts
-
+	var proxyResolver resolver.Resolver = r.Resolver
 	if r.ProxyResolver.Invalid() {
-		resolver.ProxyServerHostResolver = r.ProxyResolver
-	} else {
-		resolver.ProxyServerHostResolver = r.Resolver
+		proxyResolver = r.ProxyResolver
 	}
 
+	var directResolver resolver.Resolver = r.Resolver
 	if r.DirectResolver.Invalid() {
-		resolver.DirectHostResolver = r.DirectResolver
-	} else {
-		resolver.DirectHostResolver = r.Resolver
+		directResolver = r.DirectResolver
 	}
+
+	resolver.SetDNS(r, proxyResolver, directResolver, m, s, c.UseSystemHosts)
 
 	lc := inbound.NewListenConfig()
 	lc.SetRouteMark(c.ListenRoutingMark)
@@ -307,31 +319,41 @@ func updateDNS(c *config.DNS, generalIPv6 bool) {
 }
 
 func updateHosts(tree *trie.DomainTrie[resolver.HostValue]) {
-	resolver.DefaultHosts = resolver.NewHosts(tree)
+	resolver.SetDefaultHosts(resolver.NewHosts(tree))
 }
 
-func updateProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider, engine C.Engine) {
-	oldProxies, oldProviders := tunnel.Proxies(), tunnel.Providers()
-	if engine == C.EngineXray {
-		xray.AdoptBatches(oldProxies, proxies)
+func updateRouting(cfg *config.Config) {
+	dispatcher, err := sniffer.NewDispatcher(cfg.Sniffer)
+	if err != nil {
+		log.Warnln("initial sniffer failed, err:%v", err)
 	}
-	tunnel.UpdateProxies(proxies, providers)
-	retireProxies(oldProxies, oldProviders, proxies)
+
+	oldProxies, oldProviders := tunnel.Proxies(), tunnel.Providers()
+	if cfg.General.Engine == C.EngineXray {
+		xray.AdoptBatches(oldProxies, oldProviders, cfg.Proxies, cfg.Providers)
+	} else {
+		xray.SetEngine(cfg.General.Engine)
+	}
+	tunnel.UpdateConfig(cfg.Proxies, cfg.Providers, cfg.Rules, cfg.SubRules, cfg.RuleProviders, dispatcher, cfg.General.Mode)
+	xray.SetEngine(cfg.General.Engine)
+	retireProxies(oldProxies, oldProviders)
+
+	if cfg.Sniffer.Enable {
+		log.Infoln("Sniffer is loaded and working")
+	} else {
+		log.Infoln("Sniffer is closed")
+	}
 }
 
-func retireProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider, active map[string]C.Proxy) {
+func retireProxies(proxies map[string]C.Proxy, providers map[string]P.ProxyProvider) {
 	for _, provider := range providers {
-		if owned, ok := provider.(interface{ RetireUnusedProxies(map[string]C.Proxy) }); ok {
-			owned.RetireUnusedProxies(active)
-		} else if owned, ok := provider.(interface{ RetireProxies() }); ok {
+		if owned, ok := provider.(interface{ RetireProxies() }); ok {
 			owned.RetireProxies()
 		}
 	}
-	xray.RetireUnused(proxies, active)
-}
-
-func updateRules(rules []C.Rule, subRules map[string][]C.Rule, ruleProviders map[string]P.RuleProvider) {
-	tunnel.UpdateRules(rules, subRules, ruleProviders)
+	for _, proxy := range proxies {
+		xray.RetireProxy(proxy)
+	}
 }
 
 func loadProvider[T P.Provider](providers map[string]T) {
@@ -371,21 +393,6 @@ func loadProvider[T P.Provider](providers map[string]T) {
 	wg.Wait()
 }
 
-func updateSniffer(snifferConfig *sniffer.Config) {
-	dispatcher, err := sniffer.NewDispatcher(snifferConfig)
-	if err != nil {
-		log.Warnln("initial sniffer failed, err:%v", err)
-	}
-
-	tunnel.UpdateSniffer(dispatcher)
-
-	if snifferConfig.Enable {
-		log.Infoln("Sniffer is loaded and working")
-	} else {
-		log.Infoln("Sniffer is closed")
-	}
-}
-
 func updateTunnels(tunnels []LC.Tunnel) {
 	listener.PatchTunnel(tunnels, tunnel.Tunnel)
 }
@@ -412,8 +419,12 @@ func temporaryUpdateGeneral(general *config.General) func() {
 func updateGeneral(general *config.General, logging bool) {
 	tunnel.SetMode(general.Mode)
 	xray.SetEngine(general.Engine)
+	updateGeneralSettings(general, logging)
+}
+
+func updateGeneralSettings(general *config.General, logging bool) {
 	tunnel.SetFindProcessMode(general.FindProcessMode)
-	resolver.DisableIPv6 = !general.IPv6
+	resolver.SetDisableIPv6(!general.IPv6)
 
 	dialer.SetTcpConcurrent(general.TCPConcurrent)
 	if logging && general.TCPConcurrent {
@@ -552,7 +563,8 @@ func updateIPTables(cfg *config.Config) {
 func Shutdown() {
 	mux.Lock()
 	defer mux.Unlock()
-	retireProxies(tunnel.Proxies(), tunnel.Providers(), nil)
+	tunnel.OnSuspend()
+	retireProxies(tunnel.Proxies(), tunnel.Providers())
 	listener.Cleanup()
 	tproxy.CleanupTProxyIPTables()
 	resolver.StoreFakePoolState()

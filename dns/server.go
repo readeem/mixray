@@ -3,6 +3,7 @@ package dns
 import (
 	"context"
 	"net"
+	"sync"
 
 	"github.com/readeem/mixray/common/sockopt"
 	"github.com/readeem/mixray/component/resolver"
@@ -20,6 +21,7 @@ var (
 )
 
 type Server struct {
+	serviceMu sync.RWMutex
 	service   resolver.Service
 	tcpServer *D.Server
 	udpServer *D.Server
@@ -32,7 +34,16 @@ type serverHandler struct {
 
 // ServeDNS implement D.Handler ServeDNS
 func (s serverHandler) ServeDNS(w D.ResponseWriter, r *D.Msg) {
-	msg, err := s.service.ServeMsg(context.Background(), r)
+	s.serviceMu.RLock()
+	service := s.service
+	s.serviceMu.RUnlock()
+	if service == nil {
+		m := new(D.Msg)
+		m.SetRcode(r, D.RcodeServerFailure)
+		w.WriteMsg(m)
+		return
+	}
+	msg, err := service.ServeMsg(context.Background(), r)
 	if err != nil {
 		m := new(D.Msg)
 		m.SetRcode(r, D.RcodeServerFailure)
@@ -58,7 +69,9 @@ func (s *Server) TCPHandler() D.Handler {
 }
 
 func (s *Server) SetService(service resolver.Service) {
+	s.serviceMu.Lock()
 	s.service = service
+	s.serviceMu.Unlock()
 }
 
 func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Service) {
@@ -77,7 +90,7 @@ func ReCreateServer(addr string, lc C.InboundListenConfig, service resolver.Serv
 		server.udpServer = nil
 	}
 
-	server.service = nil
+	server.SetService(nil)
 	address = ""
 
 	if addr == "" || lc == nil || service == nil {

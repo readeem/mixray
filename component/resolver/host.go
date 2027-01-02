@@ -8,6 +8,7 @@ import (
 	"strings"
 	_ "unsafe"
 
+	"github.com/readeem/mixray/common/atomic"
 	"github.com/readeem/mixray/component/resolver/hosts"
 	"github.com/readeem/mixray/component/trie"
 	"github.com/metacubex/randv2"
@@ -15,7 +16,7 @@ import (
 
 var (
 	DisableSystemHosts, _ = strconv.ParseBool(os.Getenv("DISABLE_SYSTEM_HOSTS"))
-	UseSystemHosts        bool
+	useSystemHosts        = atomic.NewBool(false)
 )
 
 type Hosts struct {
@@ -50,7 +51,7 @@ func (h *Hosts) Search(domain string, isDomain bool) (*HostValue, bool) {
 		return &hostValue, false
 	}
 
-	if !isDomain && !DisableSystemHosts && UseSystemHosts {
+	if !isDomain && !DisableSystemHosts && useSystemHosts.Load() {
 		addr, _ := hosts.LookupStaticHost(domain)
 		if hostValue, err := NewHostValue(addr); err == nil {
 			return &hostValue, true
